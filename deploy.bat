@@ -2,11 +2,12 @@
 cd /d "%~dp0"
 setlocal EnableExtensions
 
-title OMNI INVENTARIO + :: Despliegue de Produccion
+title OMNI INVENTARIO + :: Actualizacion Segura de Produccion
 
 echo ========================================================
-echo   DESPLIEGUE DE PRODUCCION - OMNI INVENTARIO +
+echo   ACTUALIZACION SEGURA - OMNI INVENTARIO +
 echo   Vite SPA + Hono API + Prisma + PM2
+echo   (Para instalacion nueva use: instalar.bat)
 echo ========================================================
 echo.
 
@@ -35,28 +36,34 @@ if errorlevel 1 (
     if errorlevel 1 goto :missing_pm2
 )
 
-:: 2. Paso de Git Opcional y Seguro (resiliente a despliegues manuales / sin Git)
-echo [1/8] Verificando actualizacion de codigo fuente...
-where git >nul 2>&1
-if %errorlevel% equ 0 (
-    git rev-parse --is-inside-work-tree >nul 2>&1
-    if not errorlevel 1 (
-        echo [LOG] Actualizando codigo fuente desde Git...
-        call git pull origin main
-        if errorlevel 1 (
-            echo [ADVERTENCIA] 'git pull origin main' reporto advertencias o cambios locales.
-            echo Continuando despliegue con los archivos locales existentes...
+:: 2. Paso de Git OPCIONAL (solo si se pasa --git-pull)
+echo [1/7] Verificando actualizacion de codigo fuente...
+if "%~1"=="--git-pull" (
+    where git >nul 2>&1
+    if %errorlevel% equ 0 (
+        git rev-parse --is-inside-work-tree >nul 2>&1
+        if not errorlevel 1 (
+            echo [LOG] Actualizando codigo fuente desde Git (--git-pull)...
+            call git pull origin main
+            if errorlevel 1 (
+                echo [ADVERTENCIA] 'git pull origin main' reporto advertencias o cambios locales.
+                echo Continuando actualizacion con los archivos locales existentes...
+            )
+        ) else (
+            echo [ADVERTENCIA] La carpeta no es un repositorio Git activo.
+            echo Continuando con archivos locales...
         )
     ) else (
-        echo [ADVERTENCIA] La carpeta no es un repositorio Git activo.
-        echo Continuando despliegue con los archivos locales copiados...
+        echo [ADVERTENCIA] Git no esta disponible en el PATH. Omitiendo git pull.
     )
 ) else (
-    echo [ADVERTENCIA] Git no esta disponible en el PATH. Omitiendo git pull y usando archivos locales.
+    echo [INFO] Omitiendo git pull. Use 'deploy.bat --git-pull' para actualizar desde Git.
 )
 
 echo.
-echo [2/8] Deteniendo omni-pos en PM2 para liberar bloqueos de archivos en Windows...
+
+:: 3. Detener omni-pos en PM2 para liberar bloqueos de archivos en Windows
+echo [2/7] Deteniendo omni-pos en PM2 para liberar bloqueos...
 call %PM2_CMD% describe omni-pos >nul 2>&1
 if not errorlevel 1 (
     set "OMNI_WAS_RUNNING=1"
@@ -67,7 +74,9 @@ if not errorlevel 1 (
 )
 
 echo.
-echo [3/8] Verificando dependencias de Node.js (modo optimizado)...
+
+:: 4. Verificando dependencias de Node.js
+echo [3/7] Verificando dependencias de Node.js...
 call npm install --prefer-offline --no-audit --no-fund
 if errorlevel 1 (
     echo [ADVERTENCIA] Reintentando instalacion con npm ci...
@@ -76,35 +85,54 @@ if errorlevel 1 (
 )
 
 echo.
-echo [4/8] Generando cliente Prisma y sincronizando esquema de base de datos...
-:: Siempre generar el cliente Prisma primero para asegurar @prisma/client en node_modules
+
+:: 5. Generando cliente Prisma y sincronizando esquema (SEGURO)
+echo [4/7] Generando cliente Prisma y sincronizando esquema (modo seguro)...
+
+:: Generar cliente Prisma primero
 if exist "node_modules\.bin\prisma.cmd" (
     call "node_modules\.bin\prisma.cmd" generate
 ) else (
     call npx prisma generate
 )
 if errorlevel 1 (
-    echo [ERROR CRITICO] Fallo la generacion local del cliente Prisma.
+    echo [ERROR CRITICO] Fallo la generacion del cliente Prisma.
     goto :deploy_failed
 )
 
-:: Sincronizar estructura de base de datos
-if exist "node_modules\.bin\prisma.cmd" (
-    call "node_modules\.bin\prisma.cmd" db push --accept-data-loss
+:: Reparar colisiones de indices UNIQUE/FK antes de sincronizar (CreditNote)
+if exist "scripts\fix-credit-note-index.mjs" (
+    call node scripts\fix-credit-note-index.mjs
+    if errorlevel 1 echo [ADVERTENCIA] El reparador de indices reporto avisos. Continuando...
+)
+
+:: Sincronizar esquema con prisma-safe-deploy.mjs (SIN --accept-data-loss)
+echo [INFO] Ejecutando sincronizacion segura (prisma-safe-deploy.mjs)...
+if exist "scripts\prisma-safe-deploy.mjs" (
+    call node scripts\prisma-safe-deploy.mjs
 ) else (
-    call npx prisma db push --accept-data-loss
+    echo [ADVERTENCIA] prisma-safe-deploy.mjs no encontrado. Usando db push como fallback.
+    if exist "node_modules\.bin\prisma.cmd" (
+        call "node_modules\.bin\prisma.cmd" db push
+    ) else (
+        call npx prisma db push
+    )
 )
 if errorlevel 1 goto :db_failed
 
 echo.
-echo [5/8] Saneando base de datos (reconciliacion de credito)...
+
+:: 6. Saneamiento de base de datos (reconciliacion de credito)
+echo [5/7] Saneando base de datos (reconciliacion de credito)...
 call npm run db:sanitize-credit
 if errorlevel 1 (
     echo [ADVERTENCIA] El saneamiento de credito reporto advertencias. Continuando...
 )
 
 echo.
-echo [6/8] Compilando frontend Vite y servidor Hono...
+
+:: 7. Compilando frontend Vite y servidor Hono
+echo [6/7] Compilando frontend Vite y servidor Hono...
 set "NODE_ENV=production"
 call npm run build
 if errorlevel 1 goto :deploy_failed
@@ -112,7 +140,9 @@ if not exist "dist\index.html" goto :missing_frontend_build
 if not exist "dist-server\index.mjs" goto :missing_backend_build
 
 echo.
-echo [7/8] Iniciando o reiniciando servicios en PM2...
+
+:: 8. Iniciando o reiniciando servicios en PM2
+echo [7/7] Iniciando o reiniciando servicios en PM2...
 call %PM2_CMD% restart omni-pos --update-env || call %PM2_CMD% startOrRestart ecosystem.config.cjs --env production --update-env
 if errorlevel 1 goto :deploy_failed
 call %PM2_CMD% describe omni-pos >nul 2>&1
@@ -123,7 +153,9 @@ if errorlevel 1 (
 )
 
 echo.
-echo [8/8] Verificando tarea de autoarranque de PM2...
+
+:: 9. Verificando tarea de autoarranque de PM2
+echo Verificando tarea de autoarranque...
 schtasks /Query /TN "omni-pos-Autostart" >nul 2>&1
 if errorlevel 1 (
     if exist "setup-autostart.ps1" (
@@ -145,7 +177,7 @@ goto :health_failed
 echo Salud HTTP confirmada: http://localhost:9003/health
 echo.
 echo ========================================================
-echo   ¡DESPLIEGUE COMPLETADO Y VERIFICADO CON EXITO!
+echo   ¡ACTUALIZACION COMPLETADA Y VERIFICADA CON EXITO!
 echo ========================================================
 echo Ver estado: %PM2_CMD% list
 echo Ver logs:   %PM2_CMD% logs omni-pos --lines 100
@@ -168,7 +200,7 @@ echo.
 echo   PASOS PARA RESOLVER:
 echo   1. Abra el archivo .env con el Bloc de Notas.
 echo   2. Verifique la variable DATABASE_URL con el formato:
-echo      DATABASE_URL="mysql://root:CONTRASEÑA_CORRECTA@localhost:3306/farmacia"
+echo      DATABASE_URL="mysql://root:CONTRASENA_CORRECTA@localhost:3306/farmacia"
 echo   3. Si la contrasena contiene caracteres especiales, codifiquelos:
 echo      '+' se escribe '%%2B'  -  '@' se escribe '%%40'  -  '#' se escribe '%%23'
 echo   4. Ejecute 'verify-db.bat' para probar la conexion inmediatamente.
@@ -179,7 +211,7 @@ goto :deploy_failed
 :deploy_failed
 echo.
 echo ========================================================
-echo   [ERROR CRITICO] Ocurrio un problema durante el despliegue.
+echo   [ERROR CRITICO] Ocurrio un problema durante la actualizacion.
 echo ========================================================
 if defined OMNI_WAS_RUNNING (
     echo Intentando reanimar omni-pos con los artefactos previos...

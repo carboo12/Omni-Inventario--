@@ -599,8 +599,6 @@ function analyze(models, catalog) {
         continue;
       }
 
-      if (plainCovering.length > 0) continue;
-
       if (catalog.incomingRefs.has(`${tableKey}|${norm(column)}`)) {
         skipped.push({
           table: actualTable,

@@ -68,7 +68,12 @@ interface DispatcherPOSProps {
   inventory: InventoryItem[];
 }
 
-const getAvailablePOSProducts = (products: Product[], inventory: InventoryItem[], inventoryType: string) => {
+const getAvailablePOSProducts = (
+  products: Product[],
+  inventory: InventoryItem[],
+  inventoryType: string,
+  enableRecipes = false
+) => {
   const productMap = new Map<string, Product>();
   products.forEach(p => productMap.set(p.id, p));
 
@@ -79,32 +84,67 @@ const getAvailablePOSProducts = (products: Product[], inventory: InventoryItem[]
       stockByProduct.set(item.productId, (stockByProduct.get(item.productId) || 0) + item.quantity);
     });
 
-  const simpleProducts = inventory
-    .filter(item => item.inventoryType === inventoryType && (stockByProduct.get(item.productId) || 0) > 0)
+  // Incluir productos registrados en inventario de esta bodega/tipo (incluso con stock <= 0)
+  const simpleFromInventory = inventory
+    .filter(item => item.inventoryType === inventoryType)
     .reduce<Product[]>((acc, item) => {
       const product = productMap.get(item.productId);
-      if (product && !(product as any).variantId) {
+      if (product && !(product as any).variantId && (product as any).type !== 'INGREDIENT' && (product as any).type !== 'RECIPE_ITEM') {
         acc.push({
           ...product,
-          stock: stockByProduct.get(product.id) || 0
+          stock: stockByProduct.get(product.id) ?? 0
         });
       }
       return acc;
     }, []);
 
-  const variantProducts = products.filter((product) =>
-    (product as any).variantId &&
-    product.inventoryType === inventoryType &&
-    Number((product as any).stock || 0) > 0
-  );
+  // Incluir también productos recién creados en el catálogo de este tipo aunque aún no tengan lote/registro en InventoryItem
+  const simpleFromCatalog = products
+    .filter(product =>
+      !(product as any).variantId &&
+      product.inventoryType === inventoryType &&
+      (product as any).type !== 'INGREDIENT' &&
+      (product as any).type !== 'RECIPE_ITEM'
+    )
+    .map(product => ({
+      ...product,
+      stock: stockByProduct.has(product.id)
+        ? (stockByProduct.get(product.id) ?? 0)
+        : Number((product as any).stock ?? 0),
+    }));
 
-  return Array.from(new Map([...simpleProducts, ...variantProducts].map(p => [p.id, p])).values());
+  // Variantes activas del tipo de inventario correspondiente (incluyendo stock <= 0)
+  const variantProducts = products
+    .filter((product) =>
+      (product as any).variantId &&
+      product.inventoryType === inventoryType
+    )
+    .map(product => ({
+      ...product,
+      stock: Number((product as any).stock ?? 0),
+    }));
+
+  const recipeProducts = enableRecipes
+    ? products
+        .filter(p => (p as any).type === 'RECIPE_ITEM' && p.inventoryType === inventoryType)
+        .map(p => ({ ...p, stock: 1 }))
+    : [];
+
+  return Array.from(
+    new Map(
+      [...simpleFromCatalog, ...simpleFromInventory, ...variantProducts, ...recipeProducts].map(p => [p.id, p])
+    ).values()
+  );
 };
 
 const getPOSProductStock = (product: Product, inventory: InventoryItem[], inventoryType: string) => {
+  if ((product as any).type === 'RECIPE_ITEM') return 1;
   if ((product as any).variantId) return Number((product as any).stock || 0);
   const matchingItems = inventory.filter(i => i.productId === product.id && i.inventoryType === inventoryType);
-  return matchingItems.reduce((sum, item) => sum + item.quantity, 0);
+  if (matchingItems.length > 0) {
+    return matchingItems.reduce((sum, item) => sum + item.quantity, 0);
+  }
+  return Number((product as any).stock || 0);
 };
 
 export function DispatcherPOS({ products, inventory }: DispatcherPOSProps) {
@@ -139,13 +179,13 @@ export function DispatcherPOS({ products, inventory }: DispatcherPOSProps) {
   };
 
   const availableProducts = useMemo(() => {
-    return getAvailablePOSProducts(products, inventory, userInventoryType).map((product) => {
-      const categoryHint = product.category.toLowerCase().split(' ')[0];
+    return getAvailablePOSProducts(products, inventory, userInventoryType, Boolean((settings as any).enableRecipes)).map((product) => {
+      const categoryHint = (product.category || 'general').toLowerCase().split(' ')[0];
       const image = placeholderImages.placeholderImages.find(img => img.id === `product-${categoryHint}`)
         || placeholderImages.placeholderImages.find(img => img.id === 'product-default');
       return { ...product, imageUrl: product.imageUrl || image?.imageUrl };
     });
-  }, [userInventoryType, products, inventory]);
+  }, [userInventoryType, products, inventory, settings]);
 
   // Categorías rápidas derivadas del catálogo disponible.
   const categories = useMemo(() => {
@@ -171,8 +211,18 @@ export function DispatcherPOS({ products, inventory }: DispatcherPOSProps) {
   }, [availableProducts, searchTerm, activeCategory]);
 
   const addToCart = (product: Product) => {
+    const currentStock = getPOSProductStock(product, inventory, userInventoryType);
+    const isRecipe = (product as any).type === 'RECIPE_ITEM';
+    if (!isRecipe && currentStock <= 0 && !allowsNegativeStock(product)) {
+      toast({
+        title: 'Producto Agotado',
+        description: buildNoStockMessage(),
+        variant: 'destructive',
+      });
+      return;
+    }
     // Abre el wizard compartido (presentación → cantidad → nivel de precio).
-    setWizardProduct({ product });
+    setWizardProduct({ product: { ...product, stock: currentStock } });
   };
 
   const handleWizardConfirm = async (product: Product, presentation: 'unit' | 'box' | string, priceLevel: number, quantity: number, presentationName?: string, presentationFactor?: number) => {
@@ -305,10 +355,20 @@ export function DispatcherPOS({ products, inventory }: DispatcherPOSProps) {
         p => p.barcode && p.barcode.toLowerCase() === searchTerm.toLowerCase()
       );
       if (exact) {
-        addToCart(exact);
+        const currentStock = getPOSProductStock(exact, inventory, userInventoryType);
+        const isRecipe = (exact as any).type === 'RECIPE_ITEM';
         setSearchTerm('');
+        if (!isRecipe && currentStock <= 0 && !allowsNegativeStock(exact)) {
+          toast({
+            title: 'Producto Agotado',
+            description: `${exact.name}: ${buildNoStockMessage()}`,
+            variant: 'destructive',
+          });
+          return;
+        }
+        addToCart(exact);
         // El wizard se encarga de re-enfocar al confirmar; aquí limpiamos el input.
-        toast({ title: 'Producto agregado', description: exact.name });
+        toast({ title: 'Producto seleccionado', description: exact.name });
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -350,6 +410,26 @@ export function DispatcherPOS({ products, inventory }: DispatcherPOSProps) {
     if (cart.length === 0) {
       toast({ title: 'Carrito Vacío', description: 'Agregue productos antes de enviar a caja.', variant: 'destructive' });
       return;
+    }
+    // Validar en tiempo real que ningún ítem del carrito se haya quedado sin stock (<= 0)
+    // antes de enviar la comanda a caja (salvo productos bajo encargo o de receta).
+    for (const item of cart) {
+      const latestProduct = products.find(p => p.id === item.product.id) || item.product;
+      const isRecipe = (latestProduct as any).type === 'RECIPE_ITEM';
+      if (isRecipe || allowsNegativeStock(latestProduct)) continue;
+      const currentStock = getPOSProductStock(latestProduct, inventory, userInventoryType);
+      const factor = resolvePresentationFactor(latestProduct, item.presentation, item.presentationName, item.presentationFactor);
+      const requiredUnits = item.quantity * factor;
+      if (currentStock <= 0 || requiredUnits > currentStock) {
+        toast({
+          title: 'Stock Insuficiente en Comanda',
+          description: currentStock <= 0
+            ? `"${latestProduct.name}" se encuentra AGOTADO (Stock: ${currentStock}). Retire el producto antes de enviar a caja.`
+            : buildInsufficientStockMessage(latestProduct.name, currentStock, requiredUnits),
+          variant: 'destructive',
+        });
+        return;
+      }
     }
     // Cliente opcional: si no se seleccionó, se asigna el perfil por defecto.
     const effectiveCustomerName = customerName.trim() || 'CLIENTE GENERAL';
@@ -590,17 +670,39 @@ export function DispatcherPOS({ products, inventory }: DispatcherPOSProps) {
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
             {filteredProducts.map((product) => {
               const price = getProductPrice(product, customerPriceLevel);
+              const isRecipe = (product as any).type === 'RECIPE_ITEM';
+              const stock = isRecipe ? 1 : getPOSProductStock(product, inventory, userInventoryType);
+              const isOutOfStock = !isRecipe && stock <= 0;
+              const allowEncargo = allowsNegativeStock(product);
+              const blocked = isOutOfStock && !allowEncargo;
+
               return (
                 <button
                   key={product.id}
                   onClick={() => addToCart(product)}
-                  className="flex min-h-[112px] flex-col justify-between overflow-hidden rounded-2xl border border-slate-200 bg-white p-3 text-left shadow-sm transition-all active:scale-[0.97] active:bg-primary/5 hover:shadow-md"
+                  className={cn(
+                    'relative flex min-h-[120px] flex-col justify-between overflow-hidden rounded-2xl border p-3 text-left shadow-sm transition-all',
+                    isOutOfStock
+                      ? 'border-red-300 bg-red-50/40 hover:border-red-400'
+                      : 'border-slate-200 bg-white active:scale-[0.97] active:bg-primary/5 hover:shadow-md',
+                    blocked && 'cursor-not-allowed opacity-85'
+                  )}
                 >
-                  <div className="min-w-0">
-                    <p className="line-clamp-2 text-[13px] font-black uppercase leading-tight text-slate-800">
+                  {isOutOfStock && (
+                    <span className="pointer-events-none select-none absolute -right-7 top-3 rotate-12 bg-red-600/90 px-6 py-0.5 text-[9px] font-black uppercase tracking-wider text-white shadow-sm">
+                      AGOTADO
+                    </span>
+                  )}
+                  <div className="min-w-0 pr-6">
+                    <p
+                      className={cn(
+                        'line-clamp-2 text-[13px] font-black uppercase leading-tight',
+                        isOutOfStock ? 'text-red-900' : 'text-slate-800'
+                      )}
+                    >
                       {product.name}
                     </p>
-                    <div className="mt-1 flex flex-wrap gap-1">
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1">
                       {product.barcode && (
                         <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[9px] text-slate-500">
                           {product.barcode}
@@ -609,11 +711,45 @@ export function DispatcherPOS({ products, inventory }: DispatcherPOSProps) {
                       {product.size && (
                         <Badge variant="secondary" className="px-1.5 py-0 text-[9px]">{product.size}</Badge>
                       )}
+                      {!isRecipe && (
+                        isOutOfStock ? (
+                          <span className="inline-flex items-center rounded-md border border-red-300 bg-red-600 px-1.5 py-0.5 text-[10px] font-black uppercase tracking-wide text-white shadow-xs">
+                            {allowEncargo ? `Agotado · Encargo (${stock})` : `Agotado (Stock: ${stock})`}
+                          </span>
+                        ) : (
+                          <span
+                            className={cn(
+                              'inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-bold',
+                              stock <= (product.minStock || 5)
+                                ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            )}
+                          >
+                            Stock: {stock}
+                          </span>
+                        )
+                      )}
                     </div>
                   </div>
                   <div className="mt-2 flex items-end justify-between">
-                    <span className="font-black text-base text-primary">{formatCurrency(price)}</span>
-                    <span className="flex h-8 w-8 items-center justify-center rounded-full bg-primary text-primary-foreground">
+                    <div className="flex flex-col">
+                      <span className={cn('font-black text-base', isOutOfStock ? 'text-red-700' : 'text-primary')}>
+                        {formatCurrency(price)}
+                      </span>
+                      {isOutOfStock && (
+                        <span className="text-[10px] font-black uppercase text-red-600">
+                          {allowEncargo ? 'Sin stock (Permite encargo)' : 'Sin existencias'}
+                        </span>
+                      )}
+                    </div>
+                    <span
+                      className={cn(
+                        'flex h-8 w-8 items-center justify-center rounded-full',
+                        blocked
+                          ? 'bg-red-100 text-red-600 border border-red-300'
+                          : 'bg-primary text-primary-foreground'
+                      )}
+                    >
                       <Plus className="h-5 w-5" />
                     </span>
                   </div>

@@ -59,7 +59,9 @@ export function ProductAddWizard({
   useEffect(() => {
     if (product) {
       const options = getBulkPresentationOptions(product);
-      const firstStep: 'presentation' | 'quantity' = options.length > 0 ? 'presentation' : 'quantity';
+      // Siempre permitir elegir la unidad base explícitamente; si hay empaques,
+      // se presentan junto a ella antes de pasar a cantidad.
+      const firstStep: 'presentation' | 'quantity' = 'presentation';
       setPending({
         product,
         step: firstStep,

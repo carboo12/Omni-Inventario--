@@ -41,6 +41,12 @@ export default defineConfig(({ mode }) => ({
                 },
               },
               {
+                urlPattern: ({ url }) =>
+                  url.pathname === '/api/actions/events' ||
+                  url.pathname === '/api/actions/catalog-version',
+                handler: 'NetworkOnly',
+              },
+              {
                 urlPattern: ({ url }) => url.pathname.startsWith('/api/actions'),
                 handler: 'NetworkFirst',
                 options: {

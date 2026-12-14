@@ -19,6 +19,12 @@ export async function getProducts(inventoryType?: string) {
             orderBy: { name: 'asc' },
             include: {
                 categoryRelation: true,
+                inventoryItem: {
+                    select: {
+                        quantity: true,
+                        inventoryType: true,
+                    }
+                },
                 productVariant: {
                     where: { active: true },
                     include: { size: true, color: true },
@@ -28,7 +34,17 @@ export async function getProducts(inventoryType?: string) {
         });
 
         const expandedProducts = products.flatMap((product: any) => {
-            if (!product.hasVariants) return [product];
+            if (!product.hasVariants) {
+                const totalStock = Array.isArray(product.inventoryItem)
+                    ? product.inventoryItem
+                          .filter((item: any) => !product.inventoryType || item.inventoryType === product.inventoryType)
+                          .reduce((sum: number, item: any) => sum + Number(item.quantity || 0), 0)
+                    : 0;
+                return [{
+                    ...product,
+                    stock: totalStock,
+                }];
+            }
 
             return product.productVariant.map((variant: any) => ({
                 ...product,

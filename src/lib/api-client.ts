@@ -13,7 +13,44 @@ export interface ActionError {
   error?: string;
 }
 
-// Guard against redirect loops: only redirect once per 5 seconds
+// Módulos cuyas mutaciones impactan el catálogo o el inventario en vivo
+const CATALOG_SYNC_MODULES = new Set([
+  'products',
+  'inventory',
+  'purchases',
+  'purchase-orders',
+  'sales',
+  'credit-notes',
+  'variants',
+  'orders',
+]);
+
+function isCatalogMutationCall(module: string, fn: string): boolean {
+  if (!CATALOG_SYNC_MODULES.has(module)) return false;
+  return !/^(get|check|find|list|search|verify|calculate|export|preview)/i.test(fn);
+}
+
+export const CATALOG_SYNC_CHANNEL = 'omni-catalog-sync';
+export const CATALOG_SYNC_EVENT = 'omni:catalog-sync';
+
+export function broadcastCatalogSync(source = 'action'): void {
+  if (typeof window === 'undefined') return;
+  const payload = { type: 'catalog-update', source, ts: Date.now() };
+  try {
+    window.dispatchEvent(new CustomEvent(CATALOG_SYNC_EVENT, { detail: payload }));
+  } catch {
+    /* ignore */
+  }
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const bc = new BroadcastChannel(CATALOG_SYNC_CHANNEL);
+      bc.postMessage(payload);
+      bc.close();
+    }
+  } catch {
+    /* ignore */
+  }
+}
 let lastAuthRedirect = 0;
 
 function handleAuthError(status: number) {
@@ -84,8 +121,13 @@ export async function callAction(
   }
 
   const text = await res.text();
-  if (!text) return { success: true };
-  return JSON.parse(text);
+  const parsed = text ? JSON.parse(text) : { success: true };
+
+  if (isCatalogMutationCall(module, fn) && parsed?.success !== false) {
+    broadcastCatalogSync(`${module}.${fn}`);
+  }
+
+  return parsed;
 }
 
 /** Wrapper tipado: genera una función que llama a la API con los mismos args. */

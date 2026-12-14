@@ -16,8 +16,10 @@ import { Button } from '@/components/ui/button';
 import { format } from 'date-fns';
 import { es } from 'date-fns/locale';
 import { useRouter } from '@/lib/router-nav';
+import { useAuth } from '@/hooks/use-auth';
 
 export function InvoiceAlerts() {
+    const { user } = useAuth();
     const { settings } = useSettings();
     const { toast } = useToast();
     const router = useRouter();
@@ -27,6 +29,12 @@ export function InvoiceAlerts() {
 
     useEffect(() => {
         const checkAlerts = async () => {
+            if (!user || user.role !== 'admin') {
+                setAlerts([]);
+                setIsOpen(false);
+                setHasChecked(true);
+                return;
+            }
             if (hasChecked) return;
             if (settings?.enableAccountsPayable === false) {
                 setHasChecked(true);
@@ -55,7 +63,9 @@ export function InvoiceAlerts() {
         if (settings) {
             checkAlerts();
         }
-    }, [settings, hasChecked]);
+    }, [settings, hasChecked, user?.role]);
+
+    if (user?.role !== 'admin') return null;
 
     if (settings?.enableAccountsPayable === false) return null;
 

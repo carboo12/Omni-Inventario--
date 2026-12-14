@@ -227,6 +227,7 @@ import { cors } from "hono/cors";
 // server/dispatcher.ts
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
+import { streamSSE } from "hono/streaming";
 import { jwtVerify as jwtVerify2 } from "jose";
 
 // src/lib/actions/admin-auth.ts
@@ -317,7 +318,35 @@ __export(audit_exports, {
 init_db();
 
 // server/shims/next-cache.ts
-function revalidatePath(_path, _type) {
+var currentCatalogVersion = Date.now();
+var listeners = /* @__PURE__ */ new Set();
+function getCatalogVersion() {
+  return currentCatalogVersion;
+}
+function emitCatalogUpdate(path = "/pos") {
+  currentCatalogVersion = Date.now();
+  const event = {
+    type: "catalog-update",
+    path,
+    version: currentCatalogVersion,
+    ts: currentCatalogVersion
+  };
+  for (const listener of listeners) {
+    try {
+      listener(event);
+    } catch {
+    }
+  }
+  return event;
+}
+function subscribeCatalogUpdates(listener) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+function revalidatePath(path, _type) {
+  emitCatalogUpdate(path || "/pos");
 }
 
 // src/lib/actions/audit.ts
@@ -1859,6 +1888,7 @@ async function createCreditNote(invoiceId, reason, itemsToReturn, sessionId, opt
   if (!session) return { success: false, error: "Unauthorized" };
   if (!reason?.trim()) return { success: false, error: "El motivo de devoluci\xF3n es obligatorio" };
   try {
+    const pharmacyMode = await BusinessGuard.isPharmacyMode();
     return await db_default.$transaction(async (tx) => {
       const invoice = await tx.salesInvoice.findUnique({
         where: { id: invoiceId },
@@ -1955,10 +1985,14 @@ async function createCreditNote(invoiceId, reason, itemsToReturn, sessionId, opt
         const restock = options.restockProductIds?.includes(original.id) || options.restockProductIds?.includes(original.productId);
         if (!restock) continue;
         const inventoryItem = await tx.inventoryItem.findFirst({
-          where: { productId: itemReturn.productId }
+          where: {
+            productId: itemReturn.productId,
+            ...pharmacyMode && invoice.inventoryType ? { inventoryType: invoice.inventoryType } : {}
+          },
+          ...pharmacyMode ? { orderBy: { expiryDate: "asc" } } : {}
         });
         if (inventoryItem) {
-          await tx.inventoryItem.update({
+          const restoredLot = await tx.inventoryItem.update({
             where: { id: inventoryItem.id },
             data: { quantity: { increment: itemReturn.quantity } }
           });
@@ -1975,10 +2009,11 @@ async function createCreditNote(invoiceId, reason, itemsToReturn, sessionId, opt
               movementType: "ENTRADA_DEVOLUCION",
               movementId: invoice.invoiceNumber.toString(),
               quantityChange: itemReturn.quantity,
-              previousQuantity: previousTotal,
-              newQuantity: currentTotal,
+              previousQuantity: pharmacyMode && inventoryItem.inventoryType === "pharmacy" ? inventoryItem.quantity : previousTotal,
+              newQuantity: pharmacyMode && inventoryItem.inventoryType === "pharmacy" ? restoredLot.quantity : currentTotal,
               userId: session.userId,
-              inventoryType: inventoryItem.inventoryType
+              inventoryType: inventoryItem.inventoryType,
+              ...pharmacyMode && inventoryItem.inventoryType === "pharmacy" ? { batchNumber: restoredLot.batch, expiryDate: restoredLot.expiryDate } : {}
             }
           });
         }
@@ -4320,7 +4355,23 @@ async function createInventoryItem(data) {
   const session = await verifySession();
   if (!session) return { success: false, error: "Unauthorized" };
   try {
-    const item = await db_default.inventoryItem.create({
+    const pharmacyItem = data.inventoryType === "pharmacy" && await BusinessGuard.isPharmacyMode();
+    const existingLot = pharmacyItem ? await db_default.inventoryItem.findFirst({
+      where: {
+        productId: data.productId,
+        inventoryType: data.inventoryType,
+        batch: data.batch,
+        expiryDate: data.expiryDate
+      }
+    }) : null;
+    const previousLotQuantity = Number(existingLot?.quantity || 0);
+    const item = existingLot ? await db_default.inventoryItem.update({
+      where: { id: existingLot.id },
+      data: {
+        quantity: { increment: data.quantity },
+        status: previousLotQuantity + data.quantity <= 0 ? "Agotado" : previousLotQuantity + data.quantity < 10 ? "Stock Bajo" : "En Stock"
+      }
+    }) : await db_default.inventoryItem.create({
       data: { id: generateUUID(), ...data }
     });
     if (typeof item.quantity === "number" && item.quantity > 0) {
@@ -4332,6 +4383,7 @@ async function createInventoryItem(data) {
       });
       const currentTotal = currentStockRecords.reduce((sum, i) => sum + (i.quantity || 0), 0);
       const previousTotal = currentTotal - item.quantity;
+      const pharmacyMode = pharmacyItem;
       await db_default.inventoryMovement.create({
         data: {
           id: generateUUID(),
@@ -4340,10 +4392,11 @@ async function createInventoryItem(data) {
           movementType: "Entrada",
           movementId: `AJUSTE-${item.id.slice(0, 8)}`,
           quantityChange: item.quantity,
-          previousQuantity: previousTotal,
-          newQuantity: currentTotal,
+          previousQuantity: pharmacyMode ? previousLotQuantity : previousTotal,
+          newQuantity: pharmacyMode ? item.quantity : currentTotal,
           userId: session.userId,
-          inventoryType: item.inventoryType || "general"
+          inventoryType: item.inventoryType || "general",
+          ...pharmacyMode ? { batchNumber: item.batch, expiryDate: item.expiryDate } : {}
         }
       });
     }
@@ -4481,6 +4534,7 @@ async function createInventoryMovement(data) {
   const session = await verifySession();
   if (!session) return { success: false, error: "Unauthorized" };
   try {
+    const pharmacyMovement = data.inventoryType === "pharmacy" && await BusinessGuard.isPharmacyMode();
     const movement = await db_default.inventoryMovement.create({
       data: {
         id: generateUUID(),
@@ -4492,7 +4546,8 @@ async function createInventoryMovement(data) {
         previousQuantity: data.previousQuantity,
         newQuantity: data.newQuantity,
         userId: data.user,
-        inventoryType: data.inventoryType
+        inventoryType: data.inventoryType,
+        ...pharmacyMovement ? { batchNumber: data.batchNumber || null, expiryDate: data.expiryDate || null } : {}
       }
     });
     return { success: true, data: movement };
@@ -4536,11 +4591,14 @@ async function bulkImportInventory(data, mode = "create", fileName, userId) {
       errors: []
     };
     const settings = await db_default.systemSettings.findFirst();
+    const pharmacyMode = settings?.businessMode === "PHARMACY";
     const exchangeRate = settings?.exchangeRate ? parseFloat(settings.exchangeRate) : 36.5;
     const importInDollars = settings?.importProductsInDollars === true;
     const priceMultiplier = importInDollars ? exchangeRate : 1;
     for (const item of data) {
       try {
+        const itemBatch = item.batch?.trim() || (pharmacyMode ? "N/A" : "STOCK-INICIAL");
+        const itemExpiryDate = item.expiryDate?.trim() || "2099-12-31";
         let categoryId = null;
         if (item.category) {
           let parentCat = await db_default.category.findFirst({
@@ -4793,16 +4851,28 @@ async function bulkImportInventory(data, mode = "create", fileName, userId) {
         } else if (item.quantity < item.minStock) {
           status = "Stock Bajo";
         }
-        const invItem = await db_default.inventoryItem.create({
+        const pharmacyItem = pharmacyMode && item.inventoryType === "pharmacy";
+        const existingLot = pharmacyItem ? await db_default.inventoryItem.findFirst({
+          where: { productId: product.id, inventoryType: item.inventoryType, batch: itemBatch, expiryDate: itemExpiryDate }
+        }) : null;
+        const previousLotQuantity = Number(existingLot?.quantity || 0);
+        if (pharmacyItem) {
+          const lotQuantity = previousLotQuantity + item.quantity;
+          status = lotQuantity <= 0 ? "Agotado" : lotQuantity < item.minStock ? "Stock Bajo" : "En Stock";
+        }
+        const invItem = existingLot ? await db_default.inventoryItem.update({
+          where: { id: existingLot.id },
+          data: { quantity: { increment: item.quantity }, status }
+        }) : await db_default.inventoryItem.create({
           data: {
             id: generateUUID(),
             productId: product.id,
             productName: item.productName,
             barcode: item.barcode || null,
             inventoryType: item.inventoryType,
-            batch: item.batch,
+            batch: itemBatch,
             quantity: item.quantity,
-            expiryDate: item.expiryDate,
+            expiryDate: itemExpiryDate,
             status
           }
         });
@@ -4821,10 +4891,11 @@ async function bulkImportInventory(data, mode = "create", fileName, userId) {
               movementType: "Entrada",
               movementId: `IMPORT-${Date.now()}-${results.inventoryItemsCreated}`,
               quantityChange: item.quantity,
-              previousQuantity: previousTotal,
-              newQuantity: currentTotal,
+              previousQuantity: pharmacyItem ? previousLotQuantity : previousTotal,
+              newQuantity: pharmacyMode && item.inventoryType === "pharmacy" ? invItem.quantity : currentTotal,
               userId: userId || session.userId,
-              inventoryType: item.inventoryType
+              inventoryType: item.inventoryType,
+              ...pharmacyMode && item.inventoryType === "pharmacy" ? { batchNumber: invItem.batch, expiryDate: invItem.expiryDate } : {}
             }
           });
         }
@@ -5892,7 +5963,9 @@ async function getInventoryMovements2(limit) {
       previousQuantity: m.previousQuantity,
       newQuantity: m.newQuantity,
       user: m.user.name,
-      inventoryType: m.inventoryType
+      inventoryType: m.inventoryType,
+      batchNumber: m.batchNumber ?? null,
+      expiryDate: m.expiryDate ?? null
     }));
     return { success: true, data: mappedMovements };
   } catch (error) {
@@ -5902,6 +5975,7 @@ async function getInventoryMovements2(limit) {
 }
 async function getKardexReport(startIso, endIso, inventoryType) {
   try {
+    const pharmacyMode = await BusinessGuard.isPharmacyMode();
     const movements = await db_default.inventoryMovement.findMany({
       where: {
         timestamp: { gte: startIso, lte: endIso },
@@ -5918,12 +5992,16 @@ async function getKardexReport(startIso, endIso, inventoryType) {
     const productMap = new Map(products.map((p) => [p.name, p]));
     const grouped = /* @__PURE__ */ new Map();
     for (const m of movements) {
-      const key = `${m.inventoryType}::${m.productName}`;
+      const batchNumber = pharmacyMode ? m.batchNumber ?? null : null;
+      const expiryDate = pharmacyMode ? m.expiryDate ?? null : null;
+      const key = pharmacyMode ? `${m.inventoryType}::${m.productName}::${batchNumber ?? "SIN_LOTE"}::${expiryDate ?? "SIN_VENCIMIENTO"}` : `${m.inventoryType}::${m.productName}`;
       let g = grouped.get(key);
       if (!g) {
         g = {
           productName: m.productName,
           inventoryType: m.inventoryType,
+          batchNumber,
+          expiryDate,
           initialStock: m.previousQuantity,
           finalStock: m.newQuantity,
           entries: 0,
@@ -5948,6 +6026,8 @@ async function getKardexReport(startIso, endIso, inventoryType) {
         barcode: p?.barcode ?? null,
         category: p?.category ?? "General",
         inventoryType: g.inventoryType,
+        batchNumber: g.batchNumber,
+        expiryDate: g.expiryDate,
         initialStock: g.initialStock,
         entries: g.entries,
         exits: g.exits,
@@ -6239,6 +6319,12 @@ async function getProducts(inventoryType) {
       orderBy: { name: "asc" },
       include: {
         categoryRelation: true,
+        inventoryItem: {
+          select: {
+            quantity: true,
+            inventoryType: true
+          }
+        },
         productVariant: {
           where: { active: true },
           include: { size: true, color: true },
@@ -6247,7 +6333,13 @@ async function getProducts(inventoryType) {
       }
     });
     const expandedProducts = products.flatMap((product) => {
-      if (!product.hasVariants) return [product];
+      if (!product.hasVariants) {
+        const totalStock = Array.isArray(product.inventoryItem) ? product.inventoryItem.filter((item) => !product.inventoryType || item.inventoryType === product.inventoryType).reduce((sum, item) => sum + Number(item.quantity || 0), 0) : 0;
+        return [{
+          ...product,
+          stock: totalStock
+        }];
+      }
       return product.productVariant.map((variant) => ({
         ...product,
         id: variant.id,
@@ -6710,6 +6802,7 @@ async function receivePurchaseOrder(id, items) {
   if (!session) return { success: false, error: "Unauthorized" };
   try {
     return await db_default.$transaction(async (tx) => {
+      const pharmacyMode = (await tx.systemSettings.findFirst({ select: { businessMode: true } }))?.businessMode === "PHARMACY";
       const order = await tx.purchaseOrder.update({
         where: { id },
         data: { status: "Received" },
@@ -6718,7 +6811,15 @@ async function receivePurchaseOrder(id, items) {
       for (const item of items) {
         const product = await tx.product.findUnique({ where: { id: item.productId } });
         if (!product) throw new Error(`Product not found: ${item.productId}`);
-        await tx.inventoryItem.create({
+        const pharmacyItem = pharmacyMode && product.inventoryType === "pharmacy";
+        const existingLot = pharmacyItem ? await tx.inventoryItem.findFirst({
+          where: { productId: item.productId, inventoryType: product.inventoryType, batch: item.batch, expiryDate: item.expiryDate }
+        }) : null;
+        const previousLotQuantity = Number(existingLot?.quantity || 0);
+        const receivedLot = existingLot ? await tx.inventoryItem.update({
+          where: { id: existingLot.id },
+          data: { quantity: { increment: item.quantity }, status: "En Stock" }
+        }) : await tx.inventoryItem.create({
           data: {
             id: generateUUID(),
             productId: item.productId,
@@ -6747,11 +6848,12 @@ async function receivePurchaseOrder(id, items) {
             movementType: "Ingreso",
             movementId: order.orderNumber,
             quantityChange: item.quantity,
-            previousQuantity: previousQty,
-            newQuantity: previousQty + item.quantity,
+            previousQuantity: pharmacyItem ? previousLotQuantity : previousQty,
+            newQuantity: pharmacyMode && product.inventoryType === "pharmacy" ? receivedLot.quantity : previousQty + item.quantity,
             userId: session.userId,
             // Use session user ID
-            inventoryType: product.inventoryType
+            inventoryType: product.inventoryType,
+            ...pharmacyMode && product.inventoryType === "pharmacy" ? { batchNumber: receivedLot.batch, expiryDate: receivedLot.expiryDate } : {}
           }
         });
       }
@@ -6941,6 +7043,7 @@ async function createPurchaseInvoiceWithItems(invoiceData, items, userId) {
           details: invoiceData.details
         }
       });
+      const pharmacyMode = (await tx.systemSettings.findFirst({ select: { businessMode: true } }))?.businessMode === "PHARMACY";
       for (const item of items) {
         const bulkPerBase = item.boxUnitsPerBox || 1;
         const isBulk = item.presentation === "box" && bulkPerBase > 1;
@@ -7057,7 +7160,8 @@ async function createPurchaseInvoiceWithItems(invoiceData, items, userId) {
             where: {
               productId,
               inventoryType: normalizedItem.inventoryType,
-              batch: { in: ["STOCK-INICIAL", "N/A", "NA", "SIN LOTE", "GENERICO", ""] }
+              batch: { in: ["STOCK-INICIAL", "N/A", "NA", "SIN LOTE", "GENERICO", ""] },
+              ...pharmacyMode && normalizedItem.inventoryType === "pharmacy" ? { expiryDate: normalizedItem.expiryDate || "" } : {}
             }
           });
           if (!targetItem) {
@@ -7070,14 +7174,18 @@ async function createPurchaseInvoiceWithItems(invoiceData, items, userId) {
             where: {
               productId,
               inventoryType: normalizedItem.inventoryType,
-              batch: rawBatch
+              batch: rawBatch,
+              ...pharmacyMode && normalizedItem.inventoryType === "pharmacy" ? { expiryDate: normalizedItem.expiryDate || "" } : {}
             }
           });
         }
+        let updatedLot;
+        let previousLotQuantity = 0;
         if (targetItem) {
           const newQuantity = targetItem.quantity + normalizedItem.quantity;
           const status = newQuantity <= 0 ? "Agotado" : newQuantity < (normalizedItem.minStock || 10) ? "Stock Bajo" : "En Stock";
-          await tx.inventoryItem.update({
+          previousLotQuantity = targetItem.quantity;
+          updatedLot = await tx.inventoryItem.update({
             where: { id: targetItem.id },
             data: {
               quantity: newQuantity,
@@ -7088,7 +7196,7 @@ async function createPurchaseInvoiceWithItems(invoiceData, items, userId) {
           });
         } else {
           const status = normalizedItem.quantity <= 0 ? "Agotado" : normalizedItem.quantity < (normalizedItem.minStock || 10) ? "Stock Bajo" : "En Stock";
-          await tx.inventoryItem.create({
+          updatedLot = await tx.inventoryItem.create({
             data: {
               id: generateUUID(),
               productId,
@@ -7115,10 +7223,11 @@ async function createPurchaseInvoiceWithItems(invoiceData, items, userId) {
             movementType: "Entrada",
             movementId: `FACTURA-${invoice.invoiceNumber}`,
             quantityChange: normalizedItem.quantity,
-            previousQuantity: previousTotal,
-            newQuantity: currentTotal,
+            previousQuantity: pharmacyMode && normalizedItem.inventoryType === "pharmacy" ? previousLotQuantity : previousTotal,
+            newQuantity: pharmacyMode && normalizedItem.inventoryType === "pharmacy" ? updatedLot.quantity : currentTotal,
             userId,
-            inventoryType: normalizedItem.inventoryType
+            inventoryType: normalizedItem.inventoryType,
+            ...pharmacyMode && normalizedItem.inventoryType === "pharmacy" ? { batchNumber: updatedLot.batch, expiryDate: updatedLot.expiryDate } : {}
           }
         });
         const presentationLabel = normalizedItem.presentation === "box" ? normalizedItem.isFractional ? "QUINTAL" : "BOX" : normalizedItem.isFractional ? "UNIT" : "UNIT";
@@ -7409,6 +7518,7 @@ async function convertQuoteToInvoice(quoteId, sessionId, userId, inventoryType, 
       return { success: false, error: "Esta cotizaci\xF3n fue cancelada" };
     }
     const transactionId = `TX-${Date.now()}-${Math.floor(Math.random() * 1e3)}`;
+    const pharmacyMode = inventoryType === "pharmacy" && await BusinessGuard.isPharmacyMode();
     let createdInvoiceNumber = 0;
     await db_default.$transaction(async (tx) => {
       const quoteItems = quote.items || [];
@@ -7454,10 +7564,11 @@ async function convertQuoteToInvoice(quoteId, sessionId, userId, inventoryType, 
               movementType: "Salida",
               movementId: transactionId,
               quantityChange: -quantityToTake,
-              previousQuantity: previousTotal,
-              newQuantity: currentTotal,
+              previousQuantity: pharmacyMode ? invItem.quantity : previousTotal,
+              newQuantity: pharmacyMode ? updatedInvItem.quantity : currentTotal,
               userId,
-              inventoryType
+              inventoryType,
+              ...pharmacyMode ? { batchNumber: invItem.batch, expiryDate: invItem.expiryDate } : {}
             }
           });
           remainingToSell -= quantityToTake;
@@ -9040,18 +9151,22 @@ async function restoreReturnedStock(tx, params) {
           where: { productId: line.ingredientId, inventoryType },
           orderBy: { expiryDate: "asc" }
         });
+        const previousLotQuantity = Number(target2?.quantity || 0);
+        let restoredLot2 = target2;
         if (target2) {
           await tx.inventoryItem.update({
             where: { id: target2.id },
             data: { quantity: { increment: amount } }
           });
         } else {
-          await tx.inventoryItem.create({
+          restoredLot2 = await tx.inventoryItem.create({
             data: {
               id: generateUUID(),
               productId: line.ingredientId,
+              productName: `${productName} (insumo)`,
               quantity: amount,
-              inventoryType
+              inventoryType,
+              ...params.trackLots ? { batch: `DEVOLUCION-${movementId}`, expiryDate: "2099-12-31" } : {}
             }
           });
         }
@@ -9066,7 +9181,13 @@ async function restoreReturnedStock(tx, params) {
             previousQuantity: 0,
             newQuantity: amount,
             userId,
-            inventoryType
+            inventoryType,
+            ...params.trackLots ? {
+              batchNumber: restoredLot2?.batch || null,
+              expiryDate: restoredLot2?.expiryDate || null,
+              previousQuantity: previousLotQuantity,
+              newQuantity: previousLotQuantity + amount
+            } : {}
           }
         });
       }
@@ -9105,6 +9226,7 @@ async function restoreReturnedStock(tx, params) {
       select: { quantity: true }
     });
     const previousTotal = siblings.reduce((sum, row) => sum + (Number(row.quantity) || 0), 0);
+    const previousLotQuantity = Number(target.quantity || 0);
     await tx.inventoryItem.update({
       where: { id: target.id },
       data: { quantity: { increment: physicalUnits } }
@@ -9120,17 +9242,24 @@ async function restoreReturnedStock(tx, params) {
         previousQuantity: previousTotal,
         newQuantity: previousTotal + physicalUnits,
         userId,
-        inventoryType
+        inventoryType,
+        ...params.trackLots ? {
+          batchNumber: target.batch || null,
+          expiryDate: target.expiryDate || null,
+          previousQuantity: previousLotQuantity,
+          newQuantity: previousLotQuantity + physicalUnits
+        } : {}
       }
     });
     return;
   }
-  await tx.inventoryItem.create({
+  const restoredLot = await tx.inventoryItem.create({
     data: {
       id: generateUUID(),
       productId,
       quantity: physicalUnits,
-      inventoryType
+      inventoryType,
+      ...params.trackLots ? { batch: "DEVOLUCION", expiryDate: "2099-12-31" } : {}
     }
   });
   await tx.inventoryMovement.create({
@@ -9144,7 +9273,11 @@ async function restoreReturnedStock(tx, params) {
       previousQuantity: 0,
       newQuantity: physicalUnits,
       userId,
-      inventoryType
+      inventoryType,
+      ...params.trackLots ? {
+        batchNumber: restoredLot.batch || null,
+        expiryDate: restoredLot.expiryDate || null
+      } : {}
     }
   });
 }
@@ -9222,8 +9355,9 @@ async function settleRouteOrder(request) {
     const reason = (request.reason || "").trim() || null;
     const notes = (request.notes || "").trim() || null;
     const movementId = `RT-${invoice.invoiceNumber}-${Date.now()}`;
-    const settings = await db_default.systemSettings.findFirst({ select: { enableRecipes: true } });
+    const settings = await db_default.systemSettings.findFirst({ select: { enableRecipes: true, businessMode: true } });
     const enableRecipes = !!settings?.enableRecipes;
+    const pharmacyMode = settings?.businessMode === "PHARMACY";
     const result = await runStockSafeTransaction(async (tx) => {
       const claimed = await tx.routeSettlement.findUnique({ where: { invoiceId } });
       if (claimed) throw new Error("PEDIDO_YA_LIQUIDADO");
@@ -9262,7 +9396,8 @@ async function settleRouteOrder(request) {
           inventoryType,
           movementId,
           userId: session.userId,
-          enableRecipes
+          enableRecipes,
+          trackLots: pharmacyMode && inventoryType === "pharmacy"
         });
         await tx.routeReturnItem.create({
           data: {
@@ -9477,7 +9612,7 @@ var CreditAuthRequiredError = class extends Error {
     this.requiresAdmin = true;
   }
 };
-async function consumeIngredientStock(tx, ingredient, requiredUnits, transactionId, userId, inventoryType) {
+async function consumeIngredientStock(tx, ingredient, requiredUnits, transactionId, userId, inventoryType, trackLots = false) {
   if (requiredUnits <= 0) return;
   const inventoryItems = await tx.inventoryItem.findMany({
     where: { productId: ingredient.id, inventoryType },
@@ -9494,6 +9629,10 @@ async function consumeIngredientStock(tx, ingredient, requiredUnits, transaction
     const quantityToTake = Math.min(invItem.quantity, remaining);
     const invQtyToTake = ingredient.isFractional ? Math.ceil(quantityToTake) : quantityToTake;
     if (invQtyToTake <= 0) continue;
+    const previousLotQuantity = trackLots ? (await tx.inventoryItem.findMany({
+      where: { productId: ingredient.id, inventoryType, batch: invItem.batch, expiryDate: invItem.expiryDate },
+      select: { quantity: true }
+    })).reduce((sum, row) => sum + row.quantity, 0) : 0;
     const updatedInvItem = await tx.inventoryItem.update({
       where: { id: invItem.id },
       data: { quantity: { decrement: invQtyToTake } }
@@ -9522,10 +9661,11 @@ async function consumeIngredientStock(tx, ingredient, requiredUnits, transaction
         movementType: "Salida",
         movementId: transactionId,
         quantityChange: -(ingredient.isFractional ? quantityToTake : invQtyToTake),
-        previousQuantity: previousTotal,
-        newQuantity: currentTotal,
+        previousQuantity: trackLots ? previousLotQuantity : previousTotal,
+        newQuantity: trackLots ? previousLotQuantity - invQtyToTake : currentTotal,
         userId,
-        inventoryType
+        inventoryType,
+        ...trackLots ? { batchNumber: invItem.batch, expiryDate: invItem.expiryDate } : {}
       }
     });
     remaining -= quantityToTake;
@@ -9536,7 +9676,7 @@ async function consumeIngredientStock(tx, ingredient, requiredUnits, transaction
       where: { productId: ingredient.id, inventoryType }
     });
     const totalBefore = currentRecords.reduce((sum, i) => sum + i.quantity, 0);
-    let target = inventoryItems[inventoryItems.length - 1];
+    let target = trackLots ? inventoryItems.find((inventoryItem) => inventoryItem.batch === "ENCARGO") : inventoryItems[inventoryItems.length - 1];
     if (!target) {
       target = await tx.inventoryItem.create({
         data: {
@@ -9563,10 +9703,11 @@ async function consumeIngredientStock(tx, ingredient, requiredUnits, transaction
         movementType: "Salida",
         movementId: transactionId,
         quantityChange: -remaining,
-        previousQuantity: totalBefore,
-        newQuantity: totalBefore - remaining,
+        previousQuantity: trackLots ? target.quantity : totalBefore,
+        newQuantity: trackLots ? target.quantity - encQty : totalBefore - remaining,
         userId,
-        inventoryType
+        inventoryType,
+        ...trackLots ? { batchNumber: target.batch, expiryDate: target.expiryDate } : {}
       }
     });
   }
@@ -9579,7 +9720,9 @@ async function createSale(items, sessionId, userId, inventoryType, totalAmount, 
   const session = await verifySession();
   if (!session) return { success: false, error: "Unauthorized" };
   try {
-    const isJewelry = await BusinessGuard.isJewelryMode();
+    const businessMode = await BusinessGuard.getCurrentMode();
+    const isJewelry = businessMode === "JEWELRY";
+    const isPharmacy = businessMode === "PHARMACY" && inventoryType === "pharmacy";
     if (isJewelry && !customerId) {
       return { success: false, error: "El cliente es obligatorio para realizar ventas en modo Joyer\xEDa." };
     }
@@ -9640,7 +9783,7 @@ async function createSale(items, sessionId, userId, inventoryType, totalAmount, 
           if (recipeLines.length > 0) {
             for (const line of recipeLines) {
               const needed = physicalUnits * line.quantity;
-              await consumeIngredientStock(tx, line.ingredient, needed, transactionId, userId, inventoryType);
+              await consumeIngredientStock(tx, line.ingredient, needed, transactionId, userId, inventoryType, isPharmacy);
             }
             continue;
           }
@@ -9709,6 +9852,15 @@ async function createSale(items, sessionId, userId, inventoryType, totalAmount, 
           const quantityToTake = Math.min(invItem.quantity, remainingToSell);
           const invQtyToTake = item.product.isFractional ? Math.ceil(quantityToTake) : quantityToTake;
           if (invQtyToTake <= 0) continue;
+          const previousLotQuantity = isPharmacy ? (await tx.inventoryItem.findMany({
+            where: {
+              productId: parentProductId,
+              inventoryType,
+              batch: invItem.batch,
+              expiryDate: invItem.expiryDate
+            },
+            select: { quantity: true }
+          })).reduce((sum, row) => sum + row.quantity, 0) : 0;
           const updatedInvItem = await tx.inventoryItem.update({
             where: { id: invItem.id },
             data: {
@@ -9739,10 +9891,11 @@ async function createSale(items, sessionId, userId, inventoryType, totalAmount, 
               movementType: "Salida",
               movementId: transactionId,
               quantityChange: -(item.product.isFractional ? quantityToTake : invQtyToTake),
-              previousQuantity: previousTotal,
-              newQuantity: currentTotal,
+              previousQuantity: isPharmacy ? previousLotQuantity : previousTotal,
+              newQuantity: isPharmacy ? previousLotQuantity - invQtyToTake : currentTotal,
               userId,
-              inventoryType
+              inventoryType,
+              ...isPharmacy ? { batchNumber: invItem.batch, expiryDate: invItem.expiryDate } : {}
             }
           });
           remainingToSell -= quantityToTake;
@@ -9753,7 +9906,7 @@ async function createSale(items, sessionId, userId, inventoryType, totalAmount, 
             where: { productId: parentProductId, inventoryType }
           });
           const totalBefore = currentRecords.reduce((sum, i) => sum + i.quantity, 0);
-          let target = inventoryItems[inventoryItems.length - 1];
+          let target = isPharmacy ? inventoryItems.find((inventoryItem) => inventoryItem.batch === "ENCARGO") : inventoryItems[inventoryItems.length - 1];
           if (!target) {
             target = await tx.inventoryItem.create({
               data: {
@@ -9780,10 +9933,11 @@ async function createSale(items, sessionId, userId, inventoryType, totalAmount, 
               movementType: "Salida",
               movementId: transactionId,
               quantityChange: -remainingToSell,
-              previousQuantity: totalBefore,
-              newQuantity: totalBefore - remainingToSell,
+              previousQuantity: isPharmacy ? target.quantity : totalBefore,
+              newQuantity: isPharmacy ? target.quantity - encQty : totalBefore - remainingToSell,
               userId,
-              inventoryType
+              inventoryType,
+              ...isPharmacy ? { batchNumber: target.batch, expiryDate: target.expiryDate } : {}
             }
           });
         }
@@ -10966,6 +11120,20 @@ var actionModules = {
 };
 
 // server/dispatcher.ts
+var CATALOG_MUTATING_MODULES = /* @__PURE__ */ new Set([
+  "products",
+  "inventory",
+  "purchases",
+  "purchase-orders",
+  "sales",
+  "credit-notes",
+  "variants",
+  "orders"
+]);
+function isMutatingAction(moduleName, fnName) {
+  if (!CATALOG_MUTATING_MODULES.has(moduleName)) return false;
+  return !/^(get|check|find|list|search|verify|calculate|export|preview)/i.test(fnName);
+}
 var SESSION_COOKIE_NAME2 = "session";
 var SESSION_ENCODED_KEY = new TextEncoder().encode(
   process.env.SESSION_SECRET || "default-secret-key-change-me"
@@ -10998,6 +11166,53 @@ function readSessionCookie(header) {
 function buildDispatcherApp() {
   const app2 = new Hono();
   app2.get("/health", (c) => c.json({ ok: true, ts: Date.now() }));
+  app2.get("/api/actions/catalog-version", (c) => {
+    c.header("Cache-Control", "no-store, no-cache, must-revalidate");
+    return c.json({ version: getCatalogVersion(), ts: Date.now() });
+  });
+  app2.get("/api/actions/events", (c) => {
+    c.header("Cache-Control", "no-cache, no-transform");
+    c.header("Connection", "keep-alive");
+    c.header("X-Accel-Buffering", "no");
+    return streamSSE(c, async (stream) => {
+      let active = true;
+      const unsubscribe = subscribeCatalogUpdates((event) => {
+        if (!active) return;
+        stream.writeSSE({
+          event: "catalog-update",
+          data: JSON.stringify(event)
+        }).catch(() => {
+          active = false;
+        });
+      });
+      stream.onAbort(() => {
+        active = false;
+        unsubscribe();
+      });
+      await stream.writeSSE({
+        event: "connected",
+        data: JSON.stringify({
+          type: "connected",
+          version: getCatalogVersion(),
+          ts: Date.now()
+        })
+      });
+      while (active) {
+        await stream.sleep(15e3);
+        if (!active) break;
+        try {
+          await stream.writeSSE({
+            event: "ping",
+            data: JSON.stringify({ version: getCatalogVersion(), ts: Date.now() })
+          });
+        } catch {
+          active = false;
+          break;
+        }
+      }
+      unsubscribe();
+    });
+  });
   app2.post("/api/actions/reports/getTicketHistory", async (c) => {
     const action = actionModules.reports.getTicketHistory;
     let args = [];
@@ -11124,6 +11339,12 @@ function buildDispatcherApp() {
     for (const cookie of setCookies) {
       c.header("Set-Cookie", cookie, { append: true });
     }
+    if (isMutatingAction(String(moduleName), fnName)) {
+      const ok = !result || typeof result !== "object" || !("success" in result) || result.success !== false;
+      if (ok) {
+        emitCatalogUpdate(`/${String(moduleName)}/${fnName}`);
+      }
+    }
     return c.json(result);
   });
   return app2;
@@ -11139,7 +11360,14 @@ var __dirname = fileURLToPath(new URL(".", import.meta.url));
 var PORT = Number(process.env.PORT || 9003);
 var FRONTEND_DIR = resolve(__dirname, "../dist");
 var app = buildDispatcherApp();
-app.use("*", compress());
+var compressMiddleware = compress();
+app.use("*", async (c, next) => {
+  if (c.req.path === "/api/actions/events") {
+    await next();
+    return;
+  }
+  return compressMiddleware(c, next);
+});
 app.use("*", async (c, next) => {
   await next();
   const pathname = c.req.path;

@@ -501,9 +501,9 @@ const ProductCard = ({ product, onSelect, priceLevel = 1, getProductPrice }: { p
             className={cn(
                 "aspect-square bg-white border-2 border-slate-100 text-slate-900 p-2 rounded-xl flex flex-col justify-between transition-all relative overflow-hidden group shadow-sm",
                 blocked
-                    ? "border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed grayscale"
+                    ? "border-red-300 bg-red-50/40 opacity-85 cursor-not-allowed"
                     : "hover:border-primary/50 cursor-pointer hover:shadow-md",
-                !blocked && outOfStock && "border-[#FF5722]/60 bg-orange-50/60 hover:border-[#FF5722]"
+                !blocked && outOfStock && "border-red-400 bg-red-50/60 hover:border-red-500"
             )}
         >
             {/* Background Accent */}
@@ -512,14 +512,17 @@ const ProductCard = ({ product, onSelect, priceLevel = 1, getProductPrice }: { p
             {outOfStock && (
                 <span className={cn(
                     "absolute top-1.5 left-1.5 z-10 text-white text-[8px] font-black px-1.5 py-0.5 rounded uppercase tracking-wide shadow-sm",
-                    blocked ? "bg-slate-500" : "bg-[#FF5722]"
+                    blocked ? "bg-red-600" : "bg-red-600"
                 )}>
-                    {blocked ? 'Agotado' : 'Sin Stock / Encargo'}
+                    {blocked ? 'Agotado (Stock: 0)' : 'Sin Stock / Encargo'}
                 </span>
             )}
 
-            <div className="z-10">
-                <div className="text-[11px] font-black leading-tight line-clamp-2 uppercase text-slate-800 mb-1 group-hover:text-primary transition-colors">
+            <div className={cn("z-10", outOfStock && "mt-4")}>
+                <div className={cn(
+                    "text-[11px] font-black leading-tight line-clamp-2 uppercase mb-1 transition-colors",
+                    outOfStock ? "text-red-900" : "text-slate-800 group-hover:text-primary"
+                )}>
                     {product.name}
                 </div>
                 
@@ -556,10 +559,10 @@ const ProductCard = ({ product, onSelect, priceLevel = 1, getProductPrice }: { p
                     </div>
                 )}
                 <div className={cn(
-                    "flex items-center justify-between mt-1 pt-1 border-t border-dashed border-slate-200 text-[9px] font-bold uppercase tracking-wide",
-                    blocked ? "text-slate-500" : (outOfStock ? "text-[#FF5722]" : "text-green-700")
+                    "flex items-center justify-between mt-1 pt-1 border-t border-dashed border-slate-200 text-[9px] font-black uppercase tracking-wide",
+                    outOfStock ? "text-red-600 border-red-200" : "text-green-700"
                 )}>
-                    <span>Stock:</span>
+                    <span>{outOfStock ? 'Agotado:' : 'Stock:'}</span>
                     <span>{formatNumber(stock)} {stockUnit}</span>
                 </div>
             </div>

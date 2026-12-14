@@ -5,9 +5,27 @@
 
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
+import { streamSSE } from 'hono/streaming';
 import { jwtVerify } from 'jose';
 import { actionModules } from './action-modules';
 import { createCookieStore, RequestContext, runWithContext } from './lib/request-context';
+import { emitCatalogUpdate, getCatalogVersion, subscribeCatalogUpdates } from './shims/next-cache';
+
+const CATALOG_MUTATING_MODULES = new Set([
+  'products',
+  'inventory',
+  'purchases',
+  'purchase-orders',
+  'sales',
+  'credit-notes',
+  'variants',
+  'orders',
+]);
+
+function isMutatingAction(moduleName: string, fnName: string): boolean {
+  if (!CATALOG_MUTATING_MODULES.has(moduleName)) return false;
+  return !/^(get|check|find|list|search|verify|calculate|export|preview)/i.test(fnName);
+}
 
 // Nombre de la cookie de sesión (mismo valor que SESSION_COOKIE_NAME en
 // src/lib/session.ts) y llave de firma del JWT.
@@ -52,6 +70,67 @@ export function buildDispatcherApp(): Hono {
 
   // Salud del servicio
   app.get('/health', (c) => c.json({ ok: true, ts: Date.now() }));
+
+  // Versión actual del catálogo/inventario para sincronización rápida por polling
+  app.get('/api/actions/catalog-version', (c) => {
+    c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+    return c.json({ version: getCatalogVersion(), ts: Date.now() });
+  });
+
+  // Stream Server-Sent Events (SSE) para sincronización en tiempo real del catálogo e inventario
+  app.get('/api/actions/events', (c) => {
+    c.header('Cache-Control', 'no-cache, no-transform');
+    c.header('Connection', 'keep-alive');
+    c.header('X-Accel-Buffering', 'no');
+
+    return streamSSE(c, async (stream) => {
+      let active = true;
+
+      const unsubscribe = subscribeCatalogUpdates((event) => {
+        if (!active) return;
+        stream
+          .writeSSE({
+            event: 'catalog-update',
+            data: JSON.stringify(event),
+          })
+          .catch(() => {
+            active = false;
+          });
+      });
+
+      stream.onAbort(() => {
+        active = false;
+        unsubscribe();
+      });
+
+      // Evento inicial con la versión actual del catálogo
+      await stream.writeSSE({
+        event: 'connected',
+        data: JSON.stringify({
+          type: 'connected',
+          version: getCatalogVersion(),
+          ts: Date.now(),
+        }),
+      });
+
+      // Heartbeat periódico para mantener viva la conexión en proxies/LAN
+      while (active) {
+        await stream.sleep(15_000);
+        if (!active) break;
+        try {
+          await stream.writeSSE({
+            event: 'ping',
+            data: JSON.stringify({ version: getCatalogVersion(), ts: Date.now() }),
+          });
+        } catch {
+          active = false;
+          break;
+        }
+      }
+
+      unsubscribe();
+    });
+  });
 
   // Ruta estable y explícita para el historial de tickets. Se conserva el
   // contrato del cliente ({ args: [startDate, endDate] }) y el contexto de
@@ -210,6 +289,19 @@ if (!isPublicEndpoint(String(moduleName), fnName)) {
     const setCookies = cookies.getSetCookies();
     for (const cookie of setCookies) {
       c.header('Set-Cookie', cookie, { append: true });
+    }
+
+    // Si la acción modifica productos, inventario, compras o ventas, emitir
+    // notificación en tiempo real a todos los clientes conectados (Despacho / POS).
+    if (isMutatingAction(String(moduleName), fnName)) {
+      const ok =
+        !result ||
+        typeof result !== 'object' ||
+        !('success' in (result as Record<string, unknown>)) ||
+        (result as Record<string, unknown>).success !== false;
+      if (ok) {
+        emitCatalogUpdate(`/${String(moduleName)}/${fnName}`);
+      }
     }
 
     return c.json(result);

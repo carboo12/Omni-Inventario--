@@ -23,7 +23,15 @@ const FRONTEND_DIR = resolve(__dirname, '../dist');
 const app = buildDispatcherApp();
 
 // Habilitar compresión Gzip/Deflate/Brotli nativa para todas las respuestas HTTP
-app.use('*', compress());
+// (excepto streams SSE en tiempo real para evitar buffering).
+const compressMiddleware = compress();
+app.use('*', async (c, next) => {
+  if (c.req.path === '/api/actions/events') {
+    await next();
+    return;
+  }
+  return compressMiddleware(c, next);
+});
 
 // Middleware de cabeceras de caché para acelerar carga móvil en red local (Wi-Fi/LAN)
 app.use('*', async (c, next) => {

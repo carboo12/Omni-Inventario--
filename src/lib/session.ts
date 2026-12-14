@@ -37,18 +37,31 @@ export async function decrypt(session: string | undefined = '') {
     }
 }
 
+function isSecureContext(): boolean {
+    // En desarrollo (NOODE_ENV !== 'production'), nunca secure para permitir HTTP localhost
+    if (process.env.NODE_ENV !== 'production') return false;
+    
+    // Variable de entorno explícita para forzar/desactivar secure
+    const forced = process.env.SESSION_COOKIE_SECURE;
+    if (forced !== undefined) return forced === 'true';
+    
+    // En producción, detectar si la request viene por HTTPS.
+    // Como createSession se llama desde Server Actions, no tenemos acceso directo a headers.
+    // Estrategia segura: por defecto NO secure en producción para compatibilidad LAN HTTP.
+    // El admin puede setear SESSION_COOKIE_SECURE=true si usa HTTPS/TLS real.
+    return false;
+}
+
 export async function createSession(userId: string, role: UserRole) {
     const expiresAt = new Date(Date.now() + SESSION_DURATION_MS);
     const session = await encrypt({ userId, role, expiresAt });
     const cookieStore = await cookies();
 
-    // Secure solo en producción (HTTPS). En desarrollo HTTP local la cookie
-    // con Secure no se envía, rompiendo el login.
-    const isProd = process.env.NODE_ENV === 'production';
+    const secure = isSecureContext();
 
     cookieStore.set(SESSION_COOKIE_NAME, session, {
         httpOnly: true,
-        secure: isProd,
+        secure,
         expires: expiresAt,
         maxAge: Math.floor(SESSION_DURATION_MS / 1000),
         sameSite: 'lax',

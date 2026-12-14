@@ -828,10 +828,26 @@ const { pendingSales, removePendingSale, updatePendingSale, lockPendingSale, unl
             const product = productMap.get(item.productId);
             if (!product || seen.has(product.id)) return;
             seen.add(product.id);
-            const categoryHint = product.category.toLowerCase().split(' ')[0];
+            const categoryHint = (product.category || 'general').toLowerCase().split(' ')[0];
             const image = placeholderImages.placeholderImages.find(img => img.id === `product-${categoryHint}`)
                 || placeholderImages.placeholderImages.find(img => img.id === 'product-default');
-            result.push({ ...product, imageUrl: image?.imageUrl, stock: stockByProduct.get(product.id) || 0 });
+            result.push({ ...product, imageUrl: product.imageUrl || image?.imageUrl, stock: stockByProduct.get(product.id) || 0 });
+        });
+
+        // Incluir también productos del catálogo (y variantes) de este tipo de inventario
+        // que aún no tengan registro en InventoryItem (aparecen con stock 0 / Agotado en rojo).
+        products.forEach(product => {
+            if (seen.has(product.id)) return;
+            if (product.inventoryType !== userInventoryType) return;
+            if ((product as any).type === 'INGREDIENT' || (product as any).type === 'RECIPE_ITEM') return;
+            seen.add(product.id);
+            const categoryHint = (product.category || 'general').toLowerCase().split(' ')[0];
+            const image = placeholderImages.placeholderImages.find(img => img.id === `product-${categoryHint}`)
+                || placeholderImages.placeholderImages.find(img => img.id === 'product-default');
+            const computedStock = (product as any).variantId
+                ? Number((product as any).stock || 0)
+                : (stockByProduct.get(product.id) ?? Number((product as any).stock || 0));
+            result.push({ ...product, imageUrl: product.imageUrl || image?.imageUrl, stock: computedStock });
         });
 
         // MÓDULO DE RECETAS (BOM): los platillos preparados (RECIPE_ITEM) no llevan
@@ -861,6 +877,8 @@ const addToCart = (product: Product) => {
             return;
         }
         // Abre el wizard compartido (presentación → cantidad → nivel de precio).
+        // El cajero elige presentación y nivel de precio antes de ingresar
+        // cantidad, igual que en el POS clásico y la vista del despachador.
         setWizardProduct({ product });
     };
 
@@ -1967,10 +1985,26 @@ const [isRetiroOpen, setIsRetiroOpen] = useState(false);
             const product = productMap.get(item.productId);
             if (!product || seen.has(product.id)) return;
             seen.add(product.id);
-            const categoryHint = product.category.toLowerCase().split(' ')[0];
+            const categoryHint = (product.category || 'general').toLowerCase().split(' ')[0];
             const image = placeholderImages.placeholderImages.find(img => img.id === `product-${categoryHint}`)
                 || placeholderImages.placeholderImages.find(img => img.id === 'product-default');
-            result.push({ ...product, imageUrl: image?.imageUrl, stock: stockByProduct.get(product.id) || 0 });
+            result.push({ ...product, imageUrl: product.imageUrl || image?.imageUrl, stock: stockByProduct.get(product.id) || 0 });
+        });
+
+        // Incluir también productos del catálogo (y variantes) de este tipo de inventario
+        // que aún no tengan registro en InventoryItem (aparecen con stock 0 / Agotado en rojo).
+        products.forEach(product => {
+            if (seen.has(product.id)) return;
+            if (product.inventoryType !== userInventoryType) return;
+            if ((product as any).type === 'INGREDIENT' || (product as any).type === 'RECIPE_ITEM') return;
+            seen.add(product.id);
+            const categoryHint = (product.category || 'general').toLowerCase().split(' ')[0];
+            const image = placeholderImages.placeholderImages.find(img => img.id === `product-${categoryHint}`)
+                || placeholderImages.placeholderImages.find(img => img.id === 'product-default');
+            const computedStock = (product as any).variantId
+                ? Number((product as any).stock || 0)
+                : (stockByProduct.get(product.id) ?? Number((product as any).stock || 0));
+            result.push({ ...product, imageUrl: product.imageUrl || image?.imageUrl, stock: computedStock });
         });
 
         // MÓDULO DE RECETAS (BOM): los platillos preparados (RECIPE_ITEM) no llevan
