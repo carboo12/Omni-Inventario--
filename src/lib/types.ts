@@ -156,6 +156,10 @@ export type InventoryMovement = {
   inventoryType: InventoryType;
   batchNumber?: string | null;
   expiryDate?: string | null;
+  productId?: string | null;
+  isHistoricalImport?: boolean;
+  affectsStock?: boolean;
+  importBatchId?: string | null;
 };
 
 export type Supplier = {

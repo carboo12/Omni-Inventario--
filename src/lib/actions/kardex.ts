@@ -26,6 +26,10 @@ export async function getInventoryMovements(limit?: number) {
             inventoryType: m.inventoryType as any,
             batchNumber: (m as any).batchNumber ?? null,
             expiryDate: (m as any).expiryDate ?? null,
+            productId: (m as any).productId ?? null,
+            isHistoricalImport: Boolean((m as any).isHistoricalImport),
+            affectsStock: (m as any).affectsStock !== false,
+            importBatchId: (m as any).importBatchId ?? null,
         }));
 
         return { success: true, data: mappedMovements };
@@ -61,8 +65,9 @@ export async function getKardexReport(startIso: string, endIso: string, inventor
         const movements = await db.inventoryMovement.findMany({
             where: {
                 timestamp: { gte: startIso, lte: endIso },
+                affectsStock: true,
                 ...(inventoryType && inventoryType !== 'all' ? { inventoryType } : {}),
-            },
+            } as any,
             orderBy: [{ productName: 'asc' }, { timestamp: 'asc' }],
         });
 

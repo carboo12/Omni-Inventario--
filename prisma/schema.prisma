@@ -160,6 +160,8 @@ model CashRegisterSession {
   difference       Float?
   differenceUSD    Float?
   status           String
+  /// Sesión sintética creada únicamente para agrupar importaciones de ventas históricas.
+  isHistoricalImport Boolean         @default(false)
   totalReturns     Float             @default(0)
   salesServices    Float             @default(0)
   salesAbonos      Float             @default(0)
@@ -392,6 +394,8 @@ model ImportHistory {
   importedBy            String
   importedAt            DateTime @default(now())
   mode                  String
+  /// INVENTORY | HISTORICAL_SALES
+  kind                  String   @default("INVENTORY")
   totalRows             Int
   successfulRows        Int
   failedRows            Int
@@ -434,13 +438,24 @@ model InventoryMovement {
   newQuantity      Float
   userId           String
   inventoryType    String
+  /// Producto asociado al movimiento (opcional para movimientos históricos/legados).
+  productId        String?
   /// Lote consumido o recibido (se registra para movimientos de Farmacia).
   batchNumber      String?
   /// Fecha ISO yyyy-MM-dd del lote asociado (se registra para Farmacia).
   expiryDate       String?
+  /// Movimiento creado por una importación de ventas históricas.
+  isHistoricalImport Boolean @default(false)
+  /// Si es false, el movimiento se muestra en el Kardex pero no altera existencias.
+  affectsStock     Boolean @default(true)
+  /// Identificador del lote de importación que originó el movimiento.
+  importBatchId    String?
   user             User   @relation(fields: [userId], references: [id], map: "InventoryMovement_userId_fkey")
 
   @@index([userId], map: "InventoryMovement_userId_fkey")
+  @@index([productId], map: "InventoryMovement_productId_idx")
+  @@index([isHistoricalImport], map: "InventoryMovement_isHistoricalImport_idx")
+  @@index([importBatchId], map: "InventoryMovement_importBatchId_idx")
   @@map("inventorymovement")
 }
 
@@ -732,6 +747,14 @@ model SalesInvoice {
   sessionId           String
   userId              String
   customerId          String?
+  /// Factura creada por una importación de ventas históricas (no descuenta stock actual).
+  isHistoricalImport Boolean             @default(false)
+  /// Lote de importación al que pertenece la factura (ImportHistory.id).
+  importBatchId       String?
+  /// Número de factura del sistema externo/histórico.
+  externalInvoiceNumber String?
+  /// Hash determinístico de la fila importada para evitar duplicados.
+  historicalRowHash   String?             @unique(map: "SalesInvoice_historicalRowHash_key")
   deliveryType        String              @default("COUNTER")
   deliveryStatus      String              @default("DELIVERED")
   deliveryAddress     String?
@@ -762,6 +785,8 @@ model SalesInvoice {
   @@index([userId], map: "SalesInvoice_userId_fkey")
   @@index([deliveryStatus], map: "SalesInvoice_deliveryStatus_idx")
   @@index([routeStatus], map: "SalesInvoice_routeStatus_idx")
+  @@index([isHistoricalImport], map: "SalesInvoice_isHistoricalImport_idx")
+  @@index([importBatchId], map: "SalesInvoice_importBatchId_idx")
   @@map("salesinvoice")
 }
 
@@ -773,6 +798,8 @@ model SalesInvoiceItem {
   quantity           Int
   unitPrice          Float
   totalPrice         Float
+  /// Costo unitario de la unidad vendida al momento de la venta histórica.
+  unitCost           Float?
   variantId          String?
   priceLevel         Int             @default(1)
   /// Nombre de la presentación vendida (ej: Ristra, Caja) si aplica.

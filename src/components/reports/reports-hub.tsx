@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   getReportFilters,
   getReportSummary,
@@ -52,6 +52,7 @@ import { ProfitMarginReport } from "./report-profit-margin";
 import { AgingReport } from "./report-aging";
 import { DispatcherReport } from "./report-dispatcher";
 import { ProfitByPresentationReport } from "./report-profit-by-presentation";
+import { ImportHistoricalSalesDialog } from "./import-historical-sales-dialog";
 
 type TabKey =
   | "resumen"
@@ -347,6 +348,8 @@ export function ReportsHub() {
   const [customRange, setCustomRange] = useState<DateRange | undefined>();
   const [dispProductIds, setDispProductIds] = useState<string[]>([]);
   const [dispCategoryId, setDispCategoryId] = useState<string>("all");
+  const [showImportDialog, setShowImportDialog] = useState(false);
+  const queryClient = useQueryClient();
 
   const effective = useMemo(() => {
     let from = filters.from;
@@ -471,6 +474,9 @@ export function ReportsHub() {
           </p>
         </div>
         <div className="no-print flex flex-wrap items-center gap-2">
+          <Button variant="default" size="sm" onClick={() => setShowImportDialog(true)} className="gap-1.5">
+            <FileSpreadsheet className="h-4 w-4" /> Importar ventas históricas
+          </Button>
           <Button variant="outline" size="sm" onClick={() => handleExport("pdf")} className="gap-1.5" disabled={active.isLoading}>
             <Printer className="h-4 w-4" /> Imprimir PDF
           </Button>
@@ -668,6 +674,13 @@ export function ReportsHub() {
           />
         </TabsContent>
       </Tabs>
+      <ImportHistoricalSalesDialog
+        open={showImportDialog}
+        onOpenChange={setShowImportDialog}
+        onImported={() => {
+          queryClient.invalidateQueries({ queryKey: ["reports"] });
+        }}
+      />
     </div>
   );
 }

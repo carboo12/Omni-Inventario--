@@ -76,8 +76,10 @@ export function ImportHistoryClient({ history }: ImportHistoryClientProps) {
                                                 </div>
                                             </TableCell>
                                             <TableCell>
-                                                <Badge variant={record.mode === 'create' ? 'default' : 'secondary'}>
-                                                    {record.mode === 'create' ? 'Crear' : 'Actualizar'}
+                                                <Badge variant={record.kind === 'HISTORICAL_SALES' ? 'outline' : record.mode === 'create' ? 'default' : 'secondary'}>
+                                                    {record.kind === 'HISTORICAL_SALES'
+                                                        ? 'Ventas históricas'
+                                                        : record.mode === 'create' ? 'Crear' : 'Actualizar'}
                                                 </Badge>
                                             </TableCell>
                                             <TableCell className="text-right">

@@ -342,10 +342,17 @@ export default function KardexClient({ initialMovements, businessMode }: KardexC
                           {showLotDetails && <TableCell>{mov.expiryDate || '—'}</TableCell>}
                           <TableCell>{normalizeMovementType(mov.movementType)} #{mov.movementId}</TableCell>
                           <TableCell>
-                            <Badge variant={getMovementTypeVariant(mov.movementType)} className='gap-1'>
-                              {getMovementTypeIcon(mov.movementType)}
-                              {normalizeMovementType(mov.movementType)}
-                            </Badge>
+                            <div className="flex flex-wrap items-center gap-1">
+                              <Badge variant={getMovementTypeVariant(mov.movementType)} className='gap-1'>
+                                {getMovementTypeIcon(mov.movementType)}
+                                {normalizeMovementType(mov.movementType)}
+                              </Badge>
+                              {mov.isHistoricalImport && (
+                                <Badge variant="outline" title="Importación histórica: no modifica existencias">
+                                  Histórica
+                                </Badge>
+                              )}
+                            </div>
                           </TableCell>
                           <TableCell className="text-right">{mov.previousQuantity.toFixed(3)}</TableCell>
                           <TableCell className={cn("text-right font-bold", mov.quantityChange > 0 ? 'text-green-600' : 'text-red-600')}>{mov.quantityChange.toFixed(3)}</TableCell>

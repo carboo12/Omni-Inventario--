@@ -20,6 +20,7 @@ import * as export_module from '../src/lib/actions/export';
 import * as gold_purchase from '../src/lib/actions/gold-purchase';
 import * as gold from '../src/lib/actions/gold';
 import * as held_sales from '../src/lib/actions/held-sales';
+import * as historical_sales_import from '../src/lib/actions/historical-sales-import';
 import * as import_history from '../src/lib/actions/import-history';
 import * as init_data from '../src/lib/actions/init-data';
 import * as installments from '../src/lib/actions/installments';
@@ -70,6 +71,7 @@ export const actionModules = {
   'gold-purchase': gold_purchase,
   'gold': gold,
   'held-sales': held_sales,
+  'historical-sales-import': historical_sales_import,
   'import-history': import_history,
   'init-data': init_data,
   'installments': installments,

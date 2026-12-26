@@ -72,8 +72,10 @@ export default async function ImportDetailsPage({ params }: { params: { id: stri
                         </div>
                         <div>
                             <p className="text-sm text-muted-foreground mb-2">Modo</p>
-                            <Badge variant={record.mode === 'create' ? 'default' : 'secondary'}>
-                                {record.mode === 'create' ? 'Crear Nuevos Lotes' : 'Actualizar Productos'}
+                            <Badge variant={record.kind === 'HISTORICAL_SALES' ? 'outline' : record.mode === 'create' ? 'default' : 'secondary'}>
+                                {record.kind === 'HISTORICAL_SALES'
+                                    ? 'Ventas históricas'
+                                    : record.mode === 'create' ? 'Crear Nuevos Lotes' : 'Actualizar Productos'}
                             </Badge>
                         </div>
                     </CardContent>

@@ -97,6 +97,7 @@ async function computeSessionBreakdown(client: any, sessionId: string): Promise<
             where: {
                 sessionId,
                 status: { notIn: ['PENDING', 'CANCELLED', 'VOID', 'HELD'] },
+                isHistoricalImport: false,
             },
             select: { totalAmount: true, paymentMethod: true },
         }),
@@ -193,6 +194,7 @@ export async function getSessionSalesBreakdown(sessionId: string): Promise<Sessi
 
 export async function getSessions(): Promise<CashRegisterSessionData[]> {
     const sessions = await db.cashRegisterSession.findMany({
+        where: { isHistoricalImport: false },
         orderBy: {
             openingTime: 'desc'
         },

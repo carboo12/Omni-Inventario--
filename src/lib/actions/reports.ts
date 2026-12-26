@@ -72,7 +72,7 @@ export async function getTicketHistory(startDate?: unknown, endDate?: unknown) {
         }
 
         const invoices = await db.salesInvoice.findMany({
-            where: { date: { gte: start, lte: end }, status: { not: 'REFUNDED' } },
+            where: { date: { gte: start, lte: end }, status: { not: 'REFUNDED' }, isHistoricalImport: false },
             orderBy: { date: 'desc' },
             take: 200,
             select: {
@@ -222,7 +222,8 @@ export async function getExpiringProducts(daysThreshold: number = 30) {
 
 export async function getCashClosingReport(startDate?: Date, endDate?: Date, cashierId?: string) {
     const whereClause: any = {
-        status: 'closed' // Only interested in closed sessions for the report
+        status: 'closed', // Only interested in closed sessions for the report
+        isHistoricalImport: false,
     };
 
     if (startDate && endDate) {
@@ -272,7 +273,7 @@ export async function getCashClosingReport(startDate?: Date, endDate?: Date, cas
 }
 
 export async function getCreditPerformanceData(startDate?: Date, endDate?: Date) {
-    const whereClause: any = { paymentMethod: 'Credito' };
+    const whereClause: any = { paymentMethod: 'Credito', isHistoricalImport: false };
     if (startDate && endDate) {
         whereClause.date = { gte: startDate.toISOString(), lte: endDate.toISOString() };
     }
@@ -302,7 +303,7 @@ export async function getCreditPerformanceData(startDate?: Date, endDate?: Date)
     const customers = await db.customer.findMany({
         where: { hasCredit: true },
         include: { 
-            salesInvoice: { where: { paymentMethod: 'Credito' } },
+            salesInvoice: { where: { paymentMethod: 'Credito', isHistoricalImport: false } },
             creditPayment: true 
         }
     });
@@ -481,8 +482,9 @@ async function getExchangeRateValue(): Promise<number> {
     return isNaN(rate) || rate <= 0 ? 36.5 : rate;
 }
 
-async function fetchInvoicesInRange(from?: Date, to?: Date, includeUser = true): Promise<any[]> {
+async function fetchInvoicesInRange(from?: Date, to?: Date, includeUser = true, includeHistorical = true): Promise<any[]> {
     const where: any = { status: 'COMPLETED' };
+    if (!includeHistorical) where.isHistoricalImport = false;
     if (from || to) {
         where.date = {};
         if (from) where.date.gte = from;
@@ -505,6 +507,7 @@ async function fetchInvoicesInRange(from?: Date, to?: Date, includeUser = true):
                     quantity: true,
                     unitPrice: true,
                     totalPrice: true,
+                    unitCost: true,
                     presentationFactor: true,
                     baseUnit: true,
                     bulkUnit: true,
@@ -570,6 +573,14 @@ function unitCountFor(item: any): number {
     return 0;
 }
 
+function itemCostFor(item: any, product: any): number {
+    if (item?.unitCost !== null && item?.unitCost !== undefined) {
+        const snapshot = Number(item.unitCost);
+        if (Number.isFinite(snapshot) && snapshot >= 0) return snapshot;
+    }
+    return Number(product?.cost) || 0;
+}
+
 function safePercent(num: number, den: number): number {
     return den > 0 ? (num / den) * 100 : 0;
 }
@@ -596,7 +607,7 @@ export async function getReportSummary(from?: string, to?: string) {
         for (const item of inv.salesInvoiceItem || []) {
             const units = unitCountFor(item);
             totalUnits += units;
-            totalCost += (productById.get(item.productId)?.cost || 0) * units;
+            totalCost += itemCostFor(item, productById.get(item.productId)) * units;
         }
     }
 
@@ -651,7 +662,7 @@ export async function getReportSalesByCategory(from?: string, to?: string, categ
             const p = productById.get(item.productId);
             const units = unitCountFor(item);
             const revenue = Number(item.totalPrice) || 0;
-            const cost = (p?.cost || 0) * units;
+            const cost = itemCostFor(item, p) * units;
             const key = p?.categoryId || (p?.categoryName ? `name:${p.categoryName}` : 'sin-categoria');
             const row = ensure(key, p?.categoryName || 'Sin categoría', p?.parentId || null, p?.inventoryType || '');
             row.units += units;
@@ -752,7 +763,7 @@ export async function getReportSalesByProduct(from?: string, to?: string, catego
             const units = unitCountFor(item);
             row.units += units;
             row.revenue += Number(item.totalPrice) || 0;
-            row.cost += (productById.get(item.productId)?.cost || 0) * units;
+            row.cost += itemCostFor(item, productById.get(item.productId)) * units;
             row.invoices += 1;
         }
     }
@@ -831,7 +842,7 @@ export async function getReportTopSelling(from?: string, to?: string) {
             const units = unitCountFor(item);
             row.units += units;
             row.revenue += Number(item.totalPrice) || 0;
-            row.cost += (productById.get(item.productId)?.cost || 0) * units;
+            row.cost += itemCostFor(item, productById.get(item.productId)) * units;
         }
     }
 
@@ -956,7 +967,7 @@ export async function getReportPaymentMethods(from?: string, to?: string) {
 // ---------------------------------------------------------------------------
 export async function getReportCashiers(from?: string, to?: string) {
     const { start, end } = buildInvoiceRange(parseDate(from), parseDate(to));
-    const invoices = await fetchInvoicesInRange(start, end);
+    const invoices = await fetchInvoicesInRange(start, end, true, false);
     const rate = await getExchangeRateValue();
 
     const perUser = new Map<string, any>();
@@ -985,7 +996,7 @@ export async function getReportCashiers(from?: string, to?: string) {
         }
     }
 
-    const whereSession: any = { status: 'closed' };
+    const whereSession: any = { status: 'closed', isHistoricalImport: false };
     if (start || end) {
         whereSession.openingTime = {};
         if (start) whereSession.openingTime.gte = start.toISOString();
@@ -1055,7 +1066,7 @@ export async function getReportCashiers(from?: string, to?: string) {
 // ---------------------------------------------------------------------------
 export async function getReportSalesByHour(from?: string, to?: string) {
     const { start, end } = buildInvoiceRange(parseDate(from), parseDate(to));
-    const invoices = await fetchInvoicesInRange(start, end, false);
+    const invoices = await fetchInvoicesInRange(start, end, false, false);
 
     const hours = Array.from({ length: 24 }, (_, h) => {
         const hourLabel = `${String(h).padStart(2, '0')}:00`;
@@ -1181,7 +1192,7 @@ export async function getReportProfitMargin(from?: string, to?: string) {
             const units = unitCountFor(item);
             row.units += units;
             row.revenue += Number(item.totalPrice) || 0;
-            row.cost += (productById.get(item.productId)?.cost || 0) * units;
+            row.cost += itemCostFor(item, productById.get(item.productId)) * units;
             row.invoices += 1;
         }
     }
@@ -1280,9 +1291,11 @@ export async function getReportProfitByPresentation(from?: string, to?: string) 
             const revenue = Number(item.totalPrice) || quantity * (Number(item.unitPrice) || 0);
             row.quantity += quantity;
             row.revenue += revenue;
-            // El costo de catálogo está expresado por unidad base. El factor de
-            // la presentación convierte las unidades vendidas antes de costear.
-            row.cost += (Number(product?.cost) || 0) * quantity * factor;
+            const snapshotCost = item?.unitCost !== null && item?.unitCost !== undefined ? Number(item.unitCost) : NaN;
+            const unitCost = Number.isFinite(snapshotCost) && snapshotCost >= 0
+                ? snapshotCost
+                : (Number(product?.cost) || 0) * factor;
+            row.cost += unitCost * quantity;
         }
     }
 

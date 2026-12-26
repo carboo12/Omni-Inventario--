@@ -509,14 +509,20 @@ async function decrypt(session = "") {
     return null;
   }
 }
+function isSecureContext() {
+  if (true) return false;
+  const forced = process.env.SESSION_COOKIE_SECURE;
+  if (forced !== void 0) return forced === "true";
+  return false;
+}
 async function createSession(userId, role) {
   const expiresAt = new Date(Date.now() + SESSION_DURATION_MS);
   const session = await encrypt({ userId, role, expiresAt });
   const cookieStore = await cookies();
-  const isProd = false;
+  const secure = isSecureContext();
   cookieStore.set(SESSION_COOKIE_NAME, session, {
     httpOnly: true,
-    secure: isProd,
+    secure,
     expires: expiresAt,
     maxAge: Math.floor(SESSION_DURATION_MS / 1e3),
     sameSite: "lax",
@@ -1232,7 +1238,8 @@ async function computeSessionBreakdown(client, sessionId) {
     client.salesInvoice.findMany({
       where: {
         sessionId,
-        status: { notIn: ["PENDING", "CANCELLED", "VOID", "HELD"] }
+        status: { notIn: ["PENDING", "CANCELLED", "VOID", "HELD"] },
+        isHistoricalImport: false
       },
       select: { totalAmount: true, paymentMethod: true }
     }),
@@ -1251,7 +1258,7 @@ async function computeSessionBreakdown(client, sessionId) {
       select: { totalReturns: true, salesAbonos: true, salesAbonosCard: true }
     })
   ]);
-  const round25 = (n) => Math.round(n * 100) / 100;
+  const round26 = (n) => Math.round(n * 100) / 100;
   let invoiceTotal = 0;
   let salesCash = 0;
   let salesCard = 0;
@@ -1301,12 +1308,12 @@ async function computeSessionBreakdown(client, sessionId) {
   }
   const salesServices = Number(servicesAgg._sum.amount) || 0;
   return {
-    totalSales: round25(invoiceTotal + salesServices),
-    salesCash: round25(salesCash + salesServices),
-    salesCard: round25(salesCard),
-    salesUSD: round25(salesUSD),
-    salesCredit: round25(salesCredit),
-    salesServices: round25(salesServices),
+    totalSales: round26(invoiceTotal + salesServices),
+    salesCash: round26(salesCash + salesServices),
+    salesCard: round26(salesCard),
+    salesUSD: round26(salesUSD),
+    salesCredit: round26(salesCredit),
+    salesServices: round26(salesServices),
     salesAbonos: Number(sessionRow?.salesAbonos) || 0,
     salesAbonosCard: Number(sessionRow?.salesAbonosCard) || 0,
     totalReturns: Number(sessionRow?.totalReturns) || 0
@@ -1317,6 +1324,7 @@ async function getSessionSalesBreakdown(sessionId) {
 }
 async function getSessions() {
   const sessions = await db_default.cashRegisterSession.findMany({
+    where: { isHistoricalImport: false },
     orderBy: {
       openingTime: "desc"
     },
@@ -1382,7 +1390,7 @@ async function openSession(cashierId, cashierName, initialAmount, initialAmountU
 async function closeCashSession(sessionId, payload = {}) {
   const actualCash = Number(payload?.actualCash) || 0;
   const actualUSD = Number(payload?.actualUSD) || 0;
-  const round25 = (n) => Math.round(n * 100) / 100;
+  const round26 = (n) => Math.round(n * 100) / 100;
   const result = await db_default.$transaction(async (tx) => {
     const session = await tx.cashRegisterSession.findUnique({ where: { id: sessionId } });
     if (!session) throw new Error("Session not found");
@@ -1393,11 +1401,11 @@ async function closeCashSession(sessionId, payload = {}) {
     });
     const totalOutflows = Number(outflowsAgg._sum.amount) || 0;
     const abonosCash = Math.round((breakdown.salesAbonos - breakdown.salesAbonosCard) * 100) / 100;
-    const expectedCash = round25((session.initialAmount || 0) + breakdown.salesCash + abonosCash - totalOutflows - breakdown.totalReturns);
-    const expectedUSD = round25((session.initialAmountUSD || 0) + breakdown.salesUSD);
+    const expectedCash = round26((session.initialAmount || 0) + breakdown.salesCash + abonosCash - totalOutflows - breakdown.totalReturns);
+    const expectedUSD = round26((session.initialAmountUSD || 0) + breakdown.salesUSD);
     const finalAmount = expectedCash;
-    const difference = round25(actualCash - expectedCash);
-    const differenceUSD = round25(actualUSD - expectedUSD);
+    const difference = round26(actualCash - expectedCash);
+    const differenceUSD = round26(actualUSD - expectedUSD);
     const closingTime = (/* @__PURE__ */ new Date()).toISOString();
     const updated = await tx.cashRegisterSession.update({
       where: { id: sessionId },
@@ -4082,6 +4090,700 @@ async function unlockHeldSale(id) {
   }
 }
 
+// src/lib/actions/historical-sales-import.ts
+var historical_sales_import_exports = {};
+__export(historical_sales_import_exports, {
+  commitHistoricalSalesImport: () => commitHistoricalSalesImport,
+  dryRunHistoricalSalesImport: () => dryRunHistoricalSalesImport
+});
+import { createHash } from "node:crypto";
+init_db();
+
+// src/lib/presentations.ts
+var getBulkPresentationOptions = (product) => {
+  if (!product) return [];
+  const options = [];
+  const push = (key, name, factor) => {
+    if (typeof name === "string" && name.trim().length > 0 && Number(factor) > 0) {
+      options.push({ key, name: name.trim(), factor: Number(factor) });
+    }
+  };
+  push("bulk", product.bulkUnit, product.unitsPerBulk);
+  if (product.hasBoxOption && Number(product.unitsPerBox) > 1 && !options.some((o) => o.key === "bulk")) {
+    options.push({ key: "box", name: product.bulkUnit || "Caja", factor: Number(product.unitsPerBox) });
+  }
+  push("bulk2", product.bulkUnit2, product.unitsPerBulk2);
+  push("bulk3", product.bulkUnit3, product.unitsPerBulk3);
+  return options;
+};
+var resolvePresentationFactor = (product, presentation, presentationName, presentationFactor) => {
+  if (typeof presentationFactor === "number" && presentationFactor > 0) return presentationFactor;
+  const opts = getBulkPresentationOptions(product);
+  const name = presentationName?.trim().toLowerCase();
+  const match = opts.find(
+    (o) => o.key === presentation || name && o.name.toLowerCase() === name
+  );
+  if (match) return match.factor;
+  if (presentation === "box") return Number(product.unitsPerBox || 1);
+  return 1;
+};
+
+// src/lib/credit-days.ts
+var FALLBACK_CREDIT_DAYS = 30;
+function getEffectiveCreditDays(customer, settings) {
+  const individual = customer?.creditDays;
+  if (typeof individual === "number" && Number.isFinite(individual) && individual > 0) {
+    return Math.floor(individual);
+  }
+  const global = settings?.defaultCreditDays;
+  if (typeof global === "number" && Number.isFinite(global) && global > 0) {
+    return Math.floor(global);
+  }
+  return FALLBACK_CREDIT_DAYS;
+}
+function computeCreditDueDate(invoiceDate, effectiveDays) {
+  const dueDate = new Date(invoiceDate.getTime());
+  const days = typeof effectiveDays === "number" && Number.isFinite(effectiveDays) && effectiveDays > 0 ? Math.floor(effectiveDays) : FALLBACK_CREDIT_DAYS;
+  dueDate.setDate(dueDate.getDate() + days);
+  return dueDate;
+}
+
+// src/lib/actions/historical-sales-import.ts
+var round23 = (n) => Math.round(n * 100) / 100;
+function canImportHistoricalSales(role) {
+  return role === "admin" || role === "master-admin";
+}
+function normalizeText(value) {
+  return String(value ?? "").trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+function parseNumber(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : NaN;
+  if (value === null || value === void 0) return NaN;
+  const raw = String(value).trim();
+  if (!raw) return NaN;
+  const s = raw.replace(/[^\d.,-]/g, "");
+  if (!s || s === "-" || s === "." || s === ",") return NaN;
+  const lastComma = s.lastIndexOf(",");
+  const lastDot = s.lastIndexOf(".");
+  if (lastComma > -1 && lastDot > -1) {
+    if (lastComma > lastDot) return Number(s.replace(/\./g, "").replace(",", "."));
+    return Number(s.replace(/,/g, ""));
+  }
+  if (lastComma > -1) {
+    const parts = s.split(",");
+    if (parts.length === 2 && parts[1].length <= 2) return Number(s.replace(",", "."));
+    return Number(s.replace(/,/g, ""));
+  }
+  return Number(s);
+}
+function dateFromParts(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null;
+  if (year < 1990 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const date = new Date(year, month - 1, day, 12, 0, 0, 0);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+  return date;
+}
+function parseSaleDate(value) {
+  if (value instanceof Date && Number.isFinite(value.getTime())) {
+    return dateFromParts(value.getUTCFullYear(), value.getUTCMonth() + 1, value.getUTCDate());
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const ms = Math.round((value - 25569) * 864e5);
+    const d = new Date(ms);
+    return dateFromParts(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate());
+  }
+  const raw = String(value ?? "").trim();
+  if (!raw) return null;
+  const iso = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$/);
+  if (iso) return dateFromParts(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+  const dmy = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmy) return dateFromParts(Number(dmy[3]), Number(dmy[2]), Number(dmy[1]));
+  const parsed = new Date(raw);
+  if (Number.isFinite(parsed.getTime())) {
+    return dateFromParts(parsed.getUTCFullYear(), parsed.getUTCMonth() + 1, parsed.getUTCDate());
+  }
+  return null;
+}
+function dateKey(date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+function buildProductMaps(products) {
+  const productById = /* @__PURE__ */ new Map();
+  const productByName = /* @__PURE__ */ new Map();
+  const productByBarcode = /* @__PURE__ */ new Map();
+  const variantByBarcode = /* @__PURE__ */ new Map();
+  const variantByName = /* @__PURE__ */ new Map();
+  for (const product of products) {
+    productById.set(product.id, product);
+    productByName.set(normalizeText(product.name), product);
+    if (product.barcode) productByBarcode.set(String(product.barcode).trim(), product);
+    for (const variant of product.productVariant || []) {
+      const sizeName = variant.size?.name || "N/A";
+      const colorName = variant.color?.name || "N/A";
+      const entry = { product, variant };
+      if (variant.barcode) variantByBarcode.set(String(variant.barcode).trim(), entry);
+      variantByName.set(normalizeText(`${product.name} - ${sizeName} - ${colorName}`), entry);
+    }
+  }
+  return { productById, productByName, productByBarcode, variantByBarcode, variantByName };
+}
+function resolveProduct(row, maps) {
+  const barcode = String(row.barcode ?? "").trim();
+  if (barcode) {
+    const variantEntry = maps.variantByBarcode.get(barcode);
+    if (variantEntry) return { product: variantEntry.product, variant: variantEntry.variant };
+    const product = maps.productByBarcode.get(barcode);
+    if (product) return { product, variant: null };
+  }
+  const name = normalizeText(row.productName);
+  if (name) {
+    const variantEntry = maps.variantByName.get(name);
+    if (variantEntry) return { product: variantEntry.product, variant: variantEntry.variant };
+    const product = maps.productByName.get(name);
+    if (product) {
+      if (product.hasVariants) {
+        return { error: "El producto tiene variantes; indique Codigo_Barras." };
+      }
+      return { product, variant: null };
+    }
+  }
+  return { error: "Producto no encontrado." };
+}
+function resolvePresentation(row, product) {
+  const explicitFactor = parseNumber(row.presentationFactor);
+  const presentation = String(row.presentation ?? "").trim();
+  if (Number.isFinite(explicitFactor) && explicitFactor > 0) {
+    return { factor: explicitFactor, name: presentation || null };
+  }
+  if (!presentation) return { factor: 1, name: null };
+  const key = normalizeText(presentation);
+  if (["unidad", "unit", "base", "u"].includes(key)) {
+    return { factor: 1, name: null };
+  }
+  const options = getBulkPresentationOptions(product);
+  const match = options.find((o) => normalizeText(o.key) === key || normalizeText(o.name) === key);
+  if (match) return { factor: match.factor, name: match.name };
+  return { error: `Presentaci\xF3n "${presentation}" no encontrada para el producto.` };
+}
+function resolveCustomer(row, customers) {
+  const document = String(row.customerDocument ?? "").trim().toLowerCase();
+  const name = normalizeText(row.customerName);
+  if (document) {
+    const byDoc = customers.find((c) => String(c.documentId ?? "").trim().toLowerCase() === document);
+    if (byDoc) return byDoc;
+  }
+  if (name) {
+    const byId = customers.find((c) => normalizeText(c.id) === name);
+    if (byId) return byId;
+    const byName = customers.find((c) => normalizeText(c.fullName) === name);
+    if (byName) return byName;
+  }
+  return null;
+}
+function computeInvoiceHash(group) {
+  const items = group.rows.map((r) => [
+    r.product.id,
+    r.variant?.id || "",
+    r.quantity,
+    round23(r.unitPrice),
+    r.presentationFactor,
+    round23(r.unitCost)
+  ].join(":")).sort();
+  const canonical = JSON.stringify({
+    ext: group.externalInvoiceNumber || null,
+    row: group.externalInvoiceNumber ? null : group.rows[0]?.rowNumber ?? null,
+    date: group.dateKey,
+    paymentMethod: normalizeText(group.paymentMethod),
+    customerId: group.customer?.id || null,
+    items
+  });
+  return createHash("sha256").update(canonical).digest("hex");
+}
+async function prepareImport(rows) {
+  const [products, customers, settings] = await Promise.all([
+    db_default.product.findMany({
+      include: {
+        productVariant: {
+          include: { size: true, color: true }
+        }
+      }
+    }),
+    db_default.customer.findMany({
+      select: { id: true, fullName: true, documentId: true, creditDays: true, hasCredit: true }
+    }),
+    db_default.systemSettings.findFirst({ select: { defaultCreditDays: true } })
+  ]);
+  const maps = buildProductMaps(products);
+  const rowResults = /* @__PURE__ */ new Map();
+  const preparedRows = [];
+  const todayLimit = Date.now() + 864e5;
+  rows.forEach((row, index) => {
+    const rowNumber = Number.isFinite(Number(row.rowNumber)) && Number(row.rowNumber) > 0 ? Number(row.rowNumber) : index + 1;
+    const errors = [];
+    const warnings = [];
+    const saleDate = parseSaleDate(row.saleDate);
+    if (!saleDate) {
+      errors.push("Fecha_Venta inv\xE1lida.");
+    } else if (saleDate.getTime() > todayLimit) {
+      errors.push("Fecha_Venta no puede ser futura.");
+    }
+    const quantityNum = parseNumber(row.quantity);
+    if (!Number.isFinite(quantityNum) || quantityNum <= 0) {
+      errors.push("Cantidad debe ser mayor a 0.");
+    } else if (!Number.isInteger(quantityNum)) {
+      errors.push("Cantidad debe ser un n\xFAmero entero.");
+    }
+    const unitPrice = parseNumber(row.unitPrice);
+    if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
+      errors.push("Precio_Unitario debe ser mayor a 0.");
+    }
+    const productResult = resolveProduct(row, maps);
+    let product = null;
+    let variant = null;
+    if ("error" in productResult) {
+      errors.push(productResult.error || "Producto no encontrado.");
+    } else {
+      product = productResult.product;
+      variant = productResult.variant;
+    }
+    let presentationFactor = 1;
+    let presentationName = null;
+    if (product) {
+      const presentationResult = resolvePresentation(row, product);
+      if ("error" in presentationResult) {
+        errors.push(presentationResult.error || "Presentaci\xF3n inv\xE1lida.");
+      } else {
+        presentationFactor = presentationResult.factor;
+        presentationName = presentationResult.name;
+      }
+    }
+    const explicitCost = parseNumber(row.unitCost);
+    const hasExplicitCost = row.unitCost !== void 0 && row.unitCost !== null && String(row.unitCost).trim() !== "";
+    if (hasExplicitCost && (!Number.isFinite(explicitCost) || explicitCost < 0)) {
+      errors.push("Costo_Unitario debe ser un n\xFAmero mayor o igual a 0.");
+    }
+    const paymentMethod = String(row.paymentMethod ?? "").trim() || "Efectivo";
+    const credit = isCreditPayment(paymentMethod);
+    const customer = resolveCustomer(row, customers);
+    if (credit && !customer) {
+      errors.push("Las ventas al cr\xE9dito requieren un cliente existente (Cliente o Documento_Cliente).");
+    } else if (credit && customer && !customer.hasCredit) {
+      errors.push("El cliente no tiene habilitado el cr\xE9dito.");
+    } else if (!credit && (row.customerName || row.customerDocument) && !customer) {
+      warnings.push("Cliente no encontrado; la factura se importar\xE1 como Cliente General.");
+    }
+    const externalInvoiceNumber = String(row.externalInvoiceNumber ?? "").trim() || null;
+    if (errors.length > 0 || !product || !saleDate) {
+      rowResults.set(rowNumber, {
+        rowNumber,
+        status: "error",
+        productId: product?.id,
+        productName: variant ? `${product.name} - ${variant.size?.name || "N/A"} - ${variant.color?.name || "N/A"}` : product?.name,
+        externalInvoiceNumber,
+        errors,
+        warnings: warnings.length ? warnings : void 0
+      });
+      return;
+    }
+    const baseCost = Number(variant?.cost ?? product.costPriceNIO ?? 0) || 0;
+    const unitCost = hasExplicitCost ? Math.max(0, explicitCost) : baseCost * presentationFactor;
+    const productName = variant ? `${product.name} - ${variant.size?.name || "N/A"} - ${variant.color?.name || "N/A"}` : product.name;
+    const totalPrice = round23(quantityNum * unitPrice);
+    preparedRows.push({
+      rowNumber,
+      saleDate,
+      dateKey: dateKey(saleDate),
+      product,
+      variant,
+      productName,
+      quantity: quantityNum,
+      unitPrice: round23(unitPrice),
+      totalPrice,
+      unitCost: round23(unitCost),
+      presentationName,
+      presentationFactor,
+      baseUnit: product.baseUnit || null,
+      bulkUnit: product.bulkUnit || null,
+      paymentMethod,
+      credit,
+      customer: customer || null,
+      externalInvoiceNumber,
+      warnings
+    });
+    rowResults.set(rowNumber, {
+      rowNumber,
+      status: "ok",
+      productId: product.id,
+      productName,
+      externalInvoiceNumber,
+      warnings: warnings.length ? warnings : void 0
+    });
+  });
+  const grouped = /* @__PURE__ */ new Map();
+  for (const row of preparedRows) {
+    const key = row.externalInvoiceNumber ? `EXT:${row.externalInvoiceNumber}` : `ROW:${row.rowNumber}`;
+    const list = grouped.get(key) || [];
+    list.push(row);
+    grouped.set(key, list);
+  }
+  const candidateGroups = [];
+  for (const list of grouped.values()) {
+    const first = list[0];
+    const expectedPayment = normalizeText(first.paymentMethod);
+    const expectedCustomer = first.customer?.id || null;
+    const conflicts = [];
+    if (list.some((r) => r.dateKey !== first.dateKey)) conflicts.push("Todas las filas de una misma factura deben tener la misma Fecha_Venta.");
+    if (list.some((r) => normalizeText(r.paymentMethod) !== expectedPayment)) conflicts.push("Todas las filas de una misma factura deben tener el mismo Metodo_Pago.");
+    if (list.some((r) => (r.customer?.id || null) !== expectedCustomer)) conflicts.push("Todas las filas de una misma factura deben tener el mismo Cliente.");
+    if (conflicts.length > 0) {
+      for (const r of list) {
+        const current = rowResults.get(r.rowNumber);
+        if (current) {
+          current.status = "error";
+          current.errors = [...current.errors || [], ...conflicts];
+        }
+      }
+      continue;
+    }
+    const groupBase = {
+      externalInvoiceNumber: first.externalInvoiceNumber,
+      dateKey: first.dateKey,
+      saleDate: first.saleDate,
+      paymentMethod: first.paymentMethod,
+      credit: first.credit,
+      customer: first.customer,
+      rows: [...list].sort((a, b) => a.rowNumber - b.rowNumber)
+    };
+    candidateGroups.push({ ...groupBase, hash: computeInvoiceHash(groupBase) });
+  }
+  const existingHashes = /* @__PURE__ */ new Set();
+  if (candidateGroups.length > 0) {
+    const existing = await db_default.salesInvoice.findMany({
+      where: { historicalRowHash: { in: candidateGroups.map((g) => g.hash) } },
+      select: { historicalRowHash: true }
+    });
+    for (const row of existing) {
+      if (row.historicalRowHash) existingHashes.add(row.historicalRowHash);
+    }
+  }
+  const seenHashes = /* @__PURE__ */ new Set();
+  const validGroups = [];
+  let skippedDuplicateInvoices = 0;
+  for (const group of candidateGroups) {
+    if (existingHashes.has(group.hash) || seenHashes.has(group.hash)) {
+      skippedDuplicateInvoices += 1;
+      for (const r of group.rows) {
+        const current = rowResults.get(r.rowNumber);
+        if (current) {
+          current.status = "duplicate";
+          current.errors = ["Esta factura ya fue importada previamente."];
+        }
+      }
+      continue;
+    }
+    seenHashes.add(group.hash);
+    validGroups.push(group);
+  }
+  const validRowNumbers = /* @__PURE__ */ new Set();
+  for (const group of validGroups) {
+    for (const r of group.rows) validRowNumbers.add(r.rowNumber);
+  }
+  const results = Array.from(rowResults.values()).sort((a, b) => a.rowNumber - b.rowNumber);
+  const validRows = results.filter((r) => r.status === "ok").length;
+  const invalidRows = results.filter((r) => r.status === "error").length;
+  const duplicateRows = results.filter((r) => r.status === "duplicate").length;
+  const allValidRows = validGroups.flatMap((g) => g.rows);
+  const totalAmount = round23(allValidRows.reduce((s, r) => s + r.totalPrice, 0));
+  const totalCost = round23(allValidRows.reduce((s, r) => s + r.unitCost * r.quantity, 0));
+  const creditTotal = round23(allValidRows.filter((r) => r.credit).reduce((s, r) => s + r.totalPrice, 0));
+  const totalUnits = round23(allValidRows.reduce((s, r) => s + r.quantity, 0));
+  const dates = allValidRows.map((r) => r.saleDate.getTime());
+  const summary = {
+    totalRows: rows.length,
+    validRows,
+    invalidRows,
+    duplicateRows,
+    invoiceCount: validGroups.length,
+    totalUnits,
+    totalAmount,
+    totalCost,
+    creditTotal,
+    dateFrom: dates.length ? new Date(Math.min(...dates)).toISOString() : null,
+    dateTo: dates.length ? new Date(Math.max(...dates)).toISOString() : null
+  };
+  const invoices = validGroups.map((g) => ({
+    externalInvoiceNumber: g.externalInvoiceNumber,
+    date: g.saleDate.toISOString(),
+    paymentMethod: g.paymentMethod,
+    customerName: g.customer?.fullName || null,
+    totalAmount: round23(g.rows.reduce((s, r) => s + r.totalPrice, 0)),
+    itemCount: g.rows.length
+  }));
+  return {
+    summary,
+    rowResults: results,
+    invoices,
+    groups: validGroups,
+    skippedDuplicateInvoices,
+    defaultCreditDays: settings?.defaultCreditDays ?? null
+  };
+}
+async function dryRunHistoricalSalesImport(rows, fileName) {
+  const session = await verifySession();
+  if (!session || !canImportHistoricalSales(session.role)) return { success: false, error: "No autorizado." };
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { success: false, error: "El archivo no contiene filas para importar." };
+  }
+  try {
+    const prepared = await prepareImport(rows);
+    return {
+      success: true,
+      dryRun: true,
+      data: {
+        summary: prepared.summary,
+        rows: prepared.rowResults,
+        invoices: prepared.invoices,
+        skippedDuplicateInvoices: prepared.skippedDuplicateInvoices
+      }
+    };
+  } catch (error) {
+    console.error("Error validating historical sales import:", error);
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : "No se pudo validar la importaci\xF3n."
+    };
+  }
+}
+async function commitHistoricalSalesImport(rows, fileName) {
+  const session = await verifySession();
+  if (!session || !canImportHistoricalSales(session.role)) return { success: false, error: "No autorizado." };
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { success: false, error: "El archivo no contiene filas para importar." };
+  }
+  try {
+    const prepared = await prepareImport(rows);
+    const baseData = {
+      summary: prepared.summary,
+      rows: prepared.rowResults,
+      invoices: prepared.invoices,
+      skippedDuplicateInvoices: prepared.skippedDuplicateInvoices
+    };
+    if (prepared.summary.invalidRows > 0) {
+      return {
+        success: false,
+        error: `La importaci\xF3n tiene ${prepared.summary.invalidRows} fila(s) con errores. Corrija el archivo y vuelva a intentarlo.`,
+        data: baseData
+      };
+    }
+    if (prepared.groups.length === 0) {
+      return {
+        success: true,
+        dryRun: false,
+        data: {
+          ...baseData,
+          batchId: null,
+          createdInvoices: 0,
+          createdMovements: 0
+        }
+      };
+    }
+    const actor = await db_default.user.findUnique({ where: { id: session.userId }, select: { name: true } });
+    const actorName = actor?.name || "Usuario";
+    const inventoryItems = await db_default.inventoryItem.findMany({
+      select: { productId: true, inventoryType: true, quantity: true }
+    });
+    const stockByProduct = /* @__PURE__ */ new Map();
+    for (const item of inventoryItems) {
+      const key = `${item.productId}::${item.inventoryType}`;
+      stockByProduct.set(key, (stockByProduct.get(key) || 0) + Number(item.quantity || 0));
+    }
+    const batchId = generateUUID();
+    const syntheticSessionId = generateUUID();
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    let createdMovements = 0;
+    let createdRows = 0;
+    await db_default.$transaction(async (tx) => {
+      await tx.cashRegisterSession.create({
+        data: {
+          id: syntheticSessionId,
+          cashierId: session.userId,
+          cashierName: `Importaci\xF3n hist\xF3rica - ${actorName}`,
+          openingTime: nowIso,
+          closingTime: nowIso,
+          initialAmount: 0,
+          finalAmount: 0,
+          totalSales: 0,
+          salesCash: 0,
+          salesCard: 0,
+          salesUSD: 0,
+          actualCash: 0,
+          actualUSD: 0,
+          difference: 0,
+          differenceUSD: 0,
+          status: "closed",
+          isHistoricalImport: true,
+          totalReturns: 0,
+          salesServices: 0,
+          salesAbonos: 0,
+          salesAbonosCard: 0,
+          salesCredit: 0,
+          initialAmountUSD: 0
+        }
+      });
+      for (const group of prepared.groups) {
+        const invoiceId = generateUUID();
+        const totalAmount = round23(group.rows.reduce((s, r) => s + r.totalPrice, 0));
+        const effectiveDays = getEffectiveCreditDays(group.customer, {
+          defaultCreditDays: prepared.defaultCreditDays
+        });
+        const dueDate = group.credit ? computeCreditDueDate(group.saleDate, effectiveDays) : null;
+        await tx.salesInvoice.create({
+          data: {
+            id: invoiceId,
+            date: group.saleDate,
+            totalAmount,
+            subtotal: totalAmount,
+            tax: 0,
+            pendingBalance: group.credit ? totalAmount : 0,
+            paymentMethod: group.paymentMethod,
+            status: "COMPLETED",
+            sessionId: syntheticSessionId,
+            userId: session.userId,
+            customerId: group.customer?.id || null,
+            isHistoricalImport: true,
+            importBatchId: batchId,
+            externalInvoiceNumber: group.externalInvoiceNumber,
+            historicalRowHash: group.hash,
+            deliveryType: "COUNTER",
+            deliveryStatus: "DELIVERED",
+            isPaid: !group.credit,
+            dueDate,
+            inventoryType: group.rows[0].product.inventoryType,
+            routeStatus: null,
+            salesInvoiceItem: {
+              create: group.rows.map((r) => ({
+                id: generateUUID(),
+                productId: r.product.id,
+                productName: r.productName,
+                quantity: r.quantity,
+                unitPrice: r.unitPrice,
+                totalPrice: r.totalPrice,
+                unitCost: r.unitCost,
+                variantId: r.variant?.id || null,
+                priceLevel: 1,
+                presentationName: r.presentationName,
+                presentationFactor: r.presentationFactor,
+                baseUnit: r.baseUnit,
+                bulkUnit: r.bulkUnit,
+                isEncargo: false
+              }))
+            }
+          }
+        });
+        if (group.credit && group.customer) {
+          await tx.customer.update({
+            where: { id: group.customer.id },
+            data: { currentBalance: { increment: totalAmount } }
+          });
+        }
+        for (const r of group.rows) {
+          const stockKey = `${r.product.id}::${r.product.inventoryType}`;
+          const currentStock = r.variant ? Number(r.variant.stock || 0) : Number(stockByProduct.get(stockKey) || 0);
+          const baseUnits = round23(r.quantity * r.presentationFactor);
+          await tx.inventoryMovement.create({
+            data: {
+              id: generateUUID(),
+              timestamp: group.saleDate.toISOString(),
+              productName: r.productName,
+              movementType: "Salida",
+              movementId: `HIST-${group.externalInvoiceNumber || invoiceId.slice(0, 8)}`,
+              quantityChange: -baseUnits,
+              previousQuantity: currentStock,
+              newQuantity: currentStock,
+              userId: session.userId,
+              inventoryType: r.product.inventoryType,
+              productId: r.product.id,
+              isHistoricalImport: true,
+              affectsStock: false,
+              importBatchId: batchId
+            }
+          });
+          createdMovements += 1;
+        }
+        createdRows += group.rows.length;
+      }
+      await tx.importHistory.create({
+        data: {
+          id: batchId,
+          fileName: fileName || "ventas_historicas.xlsx",
+          importedBy: session.userId,
+          mode: "historical",
+          kind: "HISTORICAL_SALES",
+          totalRows: rows.length,
+          successfulRows: createdRows,
+          failedRows: 0,
+          productsCreated: 0,
+          productsUpdated: 0,
+          inventoryItemsCreated: 0,
+          errors: null,
+          summary: JSON.stringify({
+            ...prepared.summary,
+            batchId,
+            createdInvoices: prepared.groups.length,
+            createdMovements,
+            skippedDuplicateInvoices: prepared.skippedDuplicateInvoices,
+            fileName: fileName || "ventas_historicas.xlsx",
+            importedAt: nowIso
+          })
+        }
+      });
+    });
+    try {
+      await recordAudit({
+        userId: session.userId,
+        userName: actorName,
+        action: "CREATE",
+        entity: "HistoricalSalesImport",
+        entityId: batchId,
+        description: `Import\xF3 ${prepared.groups.length} factura(s) hist\xF3rica(s) por C$${prepared.summary.totalAmount.toFixed(2)}`,
+        metadata: {
+          batchId,
+          fileName: fileName || "ventas_historicas.xlsx",
+          invoices: prepared.groups.length,
+          rows: createdRows,
+          totalAmount: prepared.summary.totalAmount,
+          movements: createdMovements
+        }
+      });
+    } catch (auditError) {
+      console.error("Error recording historical sales import audit:", auditError);
+    }
+    revalidatePath("/reports");
+    revalidatePath("/kardex");
+    revalidatePath("/inventory/import-history");
+    revalidatePath("/dashboard");
+    return {
+      success: true,
+      dryRun: false,
+      data: {
+        ...baseData,
+        batchId,
+        createdInvoices: prepared.groups.length,
+        createdMovements
+      }
+    };
+  } catch (error) {
+    console.error("Error committing historical sales import:", error);
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : "No se pudo completar la importaci\xF3n."
+    };
+  }
+}
+
 // src/lib/actions/import-history.ts
 var import_history_exports = {};
 __export(import_history_exports, {
@@ -5965,7 +6667,11 @@ async function getInventoryMovements2(limit) {
       user: m.user.name,
       inventoryType: m.inventoryType,
       batchNumber: m.batchNumber ?? null,
-      expiryDate: m.expiryDate ?? null
+      expiryDate: m.expiryDate ?? null,
+      productId: m.productId ?? null,
+      isHistoricalImport: Boolean(m.isHistoricalImport),
+      affectsStock: m.affectsStock !== false,
+      importBatchId: m.importBatchId ?? null
     }));
     return { success: true, data: mappedMovements };
   } catch (error) {
@@ -5979,6 +6685,7 @@ async function getKardexReport(startIso, endIso, inventoryType) {
     const movements = await db_default.inventoryMovement.findMany({
       where: {
         timestamp: { gte: startIso, lte: endIso },
+        affectsStock: true,
         ...inventoryType && inventoryType !== "all" ? { inventoryType } : {}
       },
       orderBy: [{ productName: "asc" }, { timestamp: "asc" }]
@@ -7828,7 +8535,7 @@ async function getTicketHistory(startDate, endDate) {
       return { success: false, error: "Rango de fechas inv\xE1lido", data: [] };
     }
     const invoices = await db_default.salesInvoice.findMany({
-      where: { date: { gte: start, lte: end }, status: { not: "REFUNDED" } },
+      where: { date: { gte: start, lte: end }, status: { not: "REFUNDED" }, isHistoricalImport: false },
       orderBy: { date: "desc" },
       take: 200,
       select: {
@@ -7949,8 +8656,9 @@ async function getExpiringProducts(daysThreshold = 30) {
 }
 async function getCashClosingReport(startDate, endDate, cashierId) {
   const whereClause = {
-    status: "closed"
+    status: "closed",
     // Only interested in closed sessions for the report
+    isHistoricalImport: false
   };
   if (startDate && endDate) {
     whereClause.openingTime = {
@@ -7993,7 +8701,7 @@ async function getCashClosingReport(startDate, endDate, cashierId) {
   }));
 }
 async function getCreditPerformanceData(startDate, endDate) {
-  const whereClause = { paymentMethod: "Credito" };
+  const whereClause = { paymentMethod: "Credito", isHistoricalImport: false };
   if (startDate && endDate) {
     whereClause.date = { gte: startDate.toISOString(), lte: endDate.toISOString() };
   }
@@ -8014,7 +8722,7 @@ async function getCreditPerformanceData(startDate, endDate) {
   const customers = await db_default.customer.findMany({
     where: { hasCredit: true },
     include: {
-      salesInvoice: { where: { paymentMethod: "Credito" } },
+      salesInvoice: { where: { paymentMethod: "Credito", isHistoricalImport: false } },
       creditPayment: true
     }
   });
@@ -8150,8 +8858,9 @@ async function getExchangeRateValue() {
   const rate = parseFloat(settings?.exchangeRate || "36.5");
   return isNaN(rate) || rate <= 0 ? 36.5 : rate;
 }
-async function fetchInvoicesInRange(from, to, includeUser = true) {
+async function fetchInvoicesInRange(from, to, includeUser = true, includeHistorical = true) {
   const where = { status: "COMPLETED" };
+  if (!includeHistorical) where.isHistoricalImport = false;
   if (from || to) {
     where.date = {};
     if (from) where.date.gte = from;
@@ -8174,6 +8883,7 @@ async function fetchInvoicesInRange(from, to, includeUser = true) {
           quantity: true,
           unitPrice: true,
           totalPrice: true,
+          unitCost: true,
           presentationFactor: true,
           baseUnit: true,
           bulkUnit: true,
@@ -8233,10 +8943,17 @@ function unitCountFor(item) {
   if (unitPrice > 0 && total > 0) return Math.abs(total / unitPrice);
   return 0;
 }
+function itemCostFor(item, product) {
+  if (item?.unitCost !== null && item?.unitCost !== void 0) {
+    const snapshot = Number(item.unitCost);
+    if (Number.isFinite(snapshot) && snapshot >= 0) return snapshot;
+  }
+  return Number(product?.cost) || 0;
+}
 function safePercent(num, den) {
   return den > 0 ? num / den * 100 : 0;
 }
-function round23(n) {
+function round24(n) {
   return Math.round(n * 100) / 100;
 }
 async function getReportSummary(from, to) {
@@ -8252,21 +8969,21 @@ async function getReportSummary(from, to) {
     for (const item of inv.salesInvoiceItem || []) {
       const units = unitCountFor(item);
       totalUnits += units;
-      totalCost += (productById.get(item.productId)?.cost || 0) * units;
+      totalCost += itemCostFor(item, productById.get(item.productId)) * units;
     }
   }
   const totalProfit = totalRevenue - totalCost;
   const count = invoices.length;
   return {
-    totalRevenue: round23(totalRevenue),
-    totalUnits: round23(totalUnits),
-    totalCost: round23(totalCost),
-    totalProfit: round23(totalProfit),
+    totalRevenue: round24(totalRevenue),
+    totalUnits: round24(totalUnits),
+    totalCost: round24(totalCost),
+    totalProfit: round24(totalProfit),
     marginPct: safePercent(totalProfit, totalRevenue),
     invoiceCount: count,
-    avgTicket: count > 0 ? round23(totalRevenue / count) : 0,
-    revenueUSD: round23(totalRevenue / rate),
-    profitUSD: round23(totalProfit / rate),
+    avgTicket: count > 0 ? round24(totalRevenue / count) : 0,
+    revenueUSD: round24(totalRevenue / rate),
+    profitUSD: round24(totalProfit / rate),
     exchangeRate: rate
   };
 }
@@ -8288,7 +9005,7 @@ async function getReportSalesByCategory(from, to, categoryId) {
       const p = productById.get(item.productId);
       const units = unitCountFor(item);
       const revenue = Number(item.totalPrice) || 0;
-      const cost = (p?.cost || 0) * units;
+      const cost = itemCostFor(item, p) * units;
       const key = p?.categoryId || (p?.categoryName ? `name:${p.categoryName}` : "sin-categoria");
       const row = ensure(key, p?.categoryName || "Sin categor\xEDa", p?.parentId || null, p?.inventoryType || "");
       row.units += units;
@@ -8302,10 +9019,10 @@ async function getReportSalesByCategory(from, to, categoryId) {
     categoryName: r.categoryName,
     parentId: r.parentId,
     inventoryType: r.inventoryType,
-    units: round23(r.units),
-    revenue: round23(r.revenue),
-    cost: round23(r.cost),
-    profit: round23(r.revenue - r.cost),
+    units: round24(r.units),
+    revenue: round24(r.revenue),
+    cost: round24(r.cost),
+    profit: round24(r.revenue - r.cost),
     marginPct: safePercent(r.revenue - r.cost, r.revenue),
     invoiceCount: r.set.size
   })).sort((a, b) => b.revenue - a.revenue);
@@ -8318,10 +9035,10 @@ async function getReportSalesByCategory(from, to, categoryId) {
     rows,
     subcategories: rows.filter((r) => r.parentId),
     total: {
-      units: round23(rows.reduce((s, r) => s + r.units, 0)),
-      revenue: round23(totalRevenue),
-      cost: round23(rows.reduce((s, r) => s + r.cost, 0)),
-      profit: round23(rows.reduce((s, r) => s + r.profit, 0)),
+      units: round24(rows.reduce((s, r) => s + r.units, 0)),
+      revenue: round24(totalRevenue),
+      cost: round24(rows.reduce((s, r) => s + r.cost, 0)),
+      profit: round24(rows.reduce((s, r) => s + r.profit, 0)),
       marginPct: safePercent(rows.reduce((s, r) => s + r.profit, 0), totalRevenue),
       invoiceCount: new Set(invoices.map((i) => i.id)).size
     }
@@ -8364,7 +9081,7 @@ async function getReportSalesByProduct(from, to, categoryId, location) {
       const units = unitCountFor(item);
       row.units += units;
       row.revenue += Number(item.totalPrice) || 0;
-      row.cost += (productById.get(item.productId)?.cost || 0) * units;
+      row.cost += itemCostFor(item, productById.get(item.productId)) * units;
       row.invoices += 1;
     }
   }
@@ -8374,14 +9091,14 @@ async function getReportSalesByProduct(from, to, categoryId, location) {
     barcode: r.barcode,
     categoryId: r.categoryId,
     categoryName: r.categoryName,
-    units: round23(r.units),
-    revenue: round23(r.revenue),
-    revenueUSD: round23(r.revenue / rate),
-    cost: round23(r.cost),
-    profit: round23(r.revenue - r.cost),
-    profitUSD: round23((r.revenue - r.cost) / rate),
+    units: round24(r.units),
+    revenue: round24(r.revenue),
+    revenueUSD: round24(r.revenue / rate),
+    cost: round24(r.cost),
+    profit: round24(r.revenue - r.cost),
+    profitUSD: round24((r.revenue - r.cost) / rate),
     marginPct: safePercent(r.revenue - r.cost, r.revenue),
-    avgUnitPrice: r.units > 0 ? round23(r.revenue / r.units) : 0,
+    avgUnitPrice: r.units > 0 ? round24(r.revenue / r.units) : 0,
     invoices: r.invoices
   })).sort((a, b) => b.revenue - a.revenue);
   if (categoryId && categoryId !== "all") {
@@ -8391,12 +9108,12 @@ async function getReportSalesByProduct(from, to, categoryId, location) {
   return {
     rows,
     total: {
-      units: round23(rows.reduce((s, r) => s + r.units, 0)),
-      revenue: round23(totalRevenue),
-      revenueUSD: round23(totalRevenue / rate),
-      cost: round23(rows.reduce((s, r) => s + r.cost, 0)),
-      profit: round23(rows.reduce((s, r) => s + r.profit, 0)),
-      profitUSD: round23(rows.reduce((s, r) => s + r.profit, 0) / rate),
+      units: round24(rows.reduce((s, r) => s + r.units, 0)),
+      revenue: round24(totalRevenue),
+      revenueUSD: round24(totalRevenue / rate),
+      cost: round24(rows.reduce((s, r) => s + r.cost, 0)),
+      profit: round24(rows.reduce((s, r) => s + r.profit, 0)),
+      profitUSD: round24(rows.reduce((s, r) => s + r.profit, 0) / rate),
       marginPct: safePercent(rows.reduce((s, r) => s + r.profit, 0), totalRevenue),
       invoices: new Set(invoices.map((i) => i.id)).size
     },
@@ -8426,7 +9143,7 @@ async function getReportTopSelling(from, to) {
       const units = unitCountFor(item);
       row.units += units;
       row.revenue += Number(item.totalPrice) || 0;
-      row.cost += (productById.get(item.productId)?.cost || 0) * units;
+      row.cost += itemCostFor(item, productById.get(item.productId)) * units;
     }
   }
   const base = Array.from(agg.values());
@@ -8454,38 +9171,38 @@ async function getReportTopSelling(from, to) {
   const unitsRows = byUnits.map((r) => ({
     productId: r.productId,
     productName: r.productName,
-    units: round23(r.units),
-    revenue: round23(r.revenue),
+    units: round24(r.units),
+    revenue: round24(r.revenue),
     revenueSharePct: r.revenueSharePct,
-    profit: round23(r.revenue - r.cost)
+    profit: round24(r.revenue - r.cost)
   }));
   const revenueRows = withCum.map((r) => ({
     productId: r.productId,
     productName: r.productName,
-    units: round23(r.units),
-    revenue: round23(r.revenue),
+    units: round24(r.units),
+    revenue: round24(r.revenue),
     revenueSharePct: r.revenueSharePct,
-    cumulativeSharePct: round23(r.cumulativeSharePct),
+    cumulativeSharePct: round24(r.cumulativeSharePct),
     isPareto80: r.cumulativeSharePct <= 80.001 || false,
-    profit: round23(r.revenue - r.cost)
+    profit: round24(r.revenue - r.cost)
   }));
   return {
     byUnits: unitsRows,
     byRevenue: revenueRows.map((r, i) => ({ ...r, isPareto80: i < paretoCount })),
-    totalRevenue: round23(totalRevenue),
-    totalUnits: round23(totalUnits),
+    totalRevenue: round24(totalRevenue),
+    totalUnits: round24(totalUnits),
     exchangeRate: rate,
     pareto: {
       count: paretoCount,
-      revenue: round23(paretoRevenue),
+      revenue: round24(paretoRevenue),
       revenueSharePct: safePercent(paretoRevenue, totalRevenue),
       headCount: Math.max(1, Math.round(base.length * 0.2))
     }
   };
 }
-var normalizeText = (value) => (value || "").toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+var normalizeText2 = (value) => (value || "").toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 function paymentBucket(paymentMethod) {
-  const m = normalizeText(paymentMethod);
+  const m = normalizeText2(paymentMethod);
   const isUsd = /USD|DOLAR/.test(m) || m.includes("$") && !m.includes("C$");
   if (isUsd) return { key: "usd", label: "D\xF3lares (USD)" };
   if (/CREDIT|FIADO/.test(m)) return { key: "credito", label: "Cr\xE9dito / Abonos" };
@@ -8511,20 +9228,20 @@ async function getReportPaymentMethods(from, to) {
     key: b.key,
     label: b.label,
     count: b.count,
-    total: round23(b.total),
+    total: round24(b.total),
     sharePct: safePercent(b.total, total),
     transactions: b.sets.size
   })).sort((a, b) => b.total - a.total);
   return {
     rows,
-    total: round23(total),
-    totalUSD: round23(total / rate),
+    total: round24(total),
+    totalUSD: round24(total / rate),
     exchangeRate: rate
   };
 }
 async function getReportCashiers(from, to) {
   const { start, end } = buildInvoiceRange(parseDate2(from), parseDate2(to));
-  const invoices = await fetchInvoicesInRange(start, end);
+  const invoices = await fetchInvoicesInRange(start, end, true, false);
   const rate = await getExchangeRateValue();
   const perUser = /* @__PURE__ */ new Map();
   const ensureUser = (userId, name) => {
@@ -8550,7 +9267,7 @@ async function getReportCashiers(from, to) {
       row.units += unitCountFor(item);
     }
   }
-  const whereSession = { status: "closed" };
+  const whereSession = { status: "closed", isHistoricalImport: false };
   if (start || end) {
     whereSession.openingTime = {};
     if (start) whereSession.openingTime.gte = start.toISOString();
@@ -8586,30 +9303,30 @@ async function getReportCashiers(from, to) {
       userId: r.userId,
       name: r.name,
       invoiceCount: r.invoiceCount,
-      revenue: round23(r.revenue),
-      revenueUSD: round23(r.revenue / rate),
-      units: round23(r.units),
-      avgTicket: r.invoiceCount > 0 ? round23(r.revenue / r.invoiceCount) : 0,
+      revenue: round24(r.revenue),
+      revenueUSD: round24(r.revenue / rate),
+      units: round24(r.units),
+      avgTicket: r.invoiceCount > 0 ? round24(r.revenue / r.invoiceCount) : 0,
       sessions: s?.sessions || 0,
-      difference: round23(s?.difference || 0),
-      differenceUSD: round23(s?.differenceUSD || 0)
+      difference: round24(s?.difference || 0),
+      differenceUSD: round24(s?.differenceUSD || 0)
     };
   }).sort((a, b) => b.revenue - a.revenue);
   return {
     rows,
     total: {
-      revenue: round23(rows.reduce((s, r) => s + r.revenue, 0)),
-      revenueUSD: round23(rows.reduce((s, r) => s + r.revenueUSD, 0)),
-      units: round23(rows.reduce((s, r) => s + r.units, 0)),
+      revenue: round24(rows.reduce((s, r) => s + r.revenue, 0)),
+      revenueUSD: round24(rows.reduce((s, r) => s + r.revenueUSD, 0)),
+      units: round24(rows.reduce((s, r) => s + r.units, 0)),
       invoices: rows.reduce((s, r) => s + r.invoiceCount, 0),
-      difference: round23(rows.reduce((s, r) => s + r.difference, 0))
+      difference: round24(rows.reduce((s, r) => s + r.difference, 0))
     },
     exchangeRate: rate
   };
 }
 async function getReportSalesByHour(from, to) {
   const { start, end } = buildInvoiceRange(parseDate2(from), parseDate2(to));
-  const invoices = await fetchInvoicesInRange(start, end, false);
+  const invoices = await fetchInvoicesInRange(start, end, false, false);
   const hours = Array.from({ length: 24 }, (_, h) => {
     const hourLabel = `${String(h).padStart(2, "0")}:00`;
     return { hour: h, label: hourLabel, count: 0, sales: 0 };
@@ -8623,9 +9340,9 @@ async function getReportSalesByHour(from, to) {
   const totalSales = hours.reduce((s, h) => s + h.sales, 0);
   const peak = [...hours].sort((a, b) => b.sales - a.sales)[0];
   return {
-    hours: hours.map((h) => ({ ...h, sales: round23(h.sales), sharePct: safePercent(h.sales, totalSales) })),
-    peak: peak ? { hour: peak.hour, label: peak.label, sales: round23(peak.sales), count: peak.count } : null,
-    totalSales: round23(totalSales)
+    hours: hours.map((h) => ({ ...h, sales: round24(h.sales), sharePct: safePercent(h.sales, totalSales) })),
+    peak: peak ? { hour: peak.hour, label: peak.label, sales: round24(peak.sales), count: peak.count } : null,
+    totalSales: round24(totalSales)
   };
 }
 async function getReportDeadStock(days, to) {
@@ -8673,7 +9390,7 @@ async function getReportDeadStock(days, to) {
       barcode: p.barcode || "",
       categoryName: cat?.name || p.category || "Sin categor\xEDa",
       stockQuantity: stock,
-      costNIO: round23(stock * (p.costPriceNIO || 0)),
+      costNIO: round24(stock * (p.costPriceNIO || 0)),
       days,
       status: "Sin ventas"
     });
@@ -8684,7 +9401,7 @@ async function getReportDeadStock(days, to) {
     days: window2,
     count: rows.length,
     stockInactiveUnits: rows.reduce((s, r) => s + r.stockQuantity, 0),
-    costValueInactive: round23(rows.reduce((s, r) => s + r.costNIO, 0))
+    costValueInactive: round24(rows.reduce((s, r) => s + r.costNIO, 0))
   };
 }
 async function getReportProfitMargin(from, to) {
@@ -8705,20 +9422,20 @@ async function getReportProfitMargin(from, to) {
       const units = unitCountFor(item);
       row.units += units;
       row.revenue += Number(item.totalPrice) || 0;
-      row.cost += (productById.get(item.productId)?.cost || 0) * units;
+      row.cost += itemCostFor(item, productById.get(item.productId)) * units;
       row.invoices += 1;
     }
   }
   const items = Array.from(agg.values()).map((r) => ({
     productId: r.productId,
     productName: r.productName,
-    units: round23(r.units),
-    avgUnitPrice: r.units > 0 ? round23(r.revenue / r.units) : 0,
-    avgUnitCost: r.units > 0 ? round23(r.cost / r.units) : 0,
-    totalRevenue: round23(r.revenue),
-    totalCost: round23(r.cost),
-    profit: round23(r.revenue - r.cost),
-    profitUSD: round23((r.revenue - r.cost) / rate),
+    units: round24(r.units),
+    avgUnitPrice: r.units > 0 ? round24(r.revenue / r.units) : 0,
+    avgUnitCost: r.units > 0 ? round24(r.cost / r.units) : 0,
+    totalRevenue: round24(r.revenue),
+    totalCost: round24(r.cost),
+    profit: round24(r.revenue - r.cost),
+    profitUSD: round24((r.revenue - r.cost) / rate),
     marginPct: safePercent(r.revenue - r.cost, r.revenue),
     invoices: r.invoices
   })).sort((a, b) => b.profit - a.profit);
@@ -8741,14 +9458,14 @@ async function getReportProfitMargin(from, to) {
     items,
     topByProfit: items.slice(0, 15),
     summary: {
-      totalRevenue: round23(totalRevenue),
-      totalRevenueUSD: round23(totalRevenue / rate),
-      totalCost: round23(totalCost),
-      totalProfit: round23(totalProfit),
-      totalProfitUSD: round23(totalProfit / rate),
+      totalRevenue: round24(totalRevenue),
+      totalRevenueUSD: round24(totalRevenue / rate),
+      totalCost: round24(totalCost),
+      totalProfit: round24(totalProfit),
+      totalProfitUSD: round24(totalProfit / rate),
       marginPct: safePercent(totalProfit, totalRevenue),
       invoiceCount: new Set(invoices.map((i) => i.id)).size,
-      units: round23(items.reduce((s, r) => s + r.units, 0)),
+      units: round24(items.reduce((s, r) => s + r.units, 0)),
       positiveProducts: items.filter((r) => r.profit > 0).length,
       negativeProducts: items.filter((r) => r.profit < 0).length
     },
@@ -8780,7 +9497,9 @@ async function getReportProfitByPresentation(from, to) {
       const revenue = Number(item.totalPrice) || quantity * (Number(item.unitPrice) || 0);
       row.quantity += quantity;
       row.revenue += revenue;
-      row.cost += (Number(product?.cost) || 0) * quantity * factor;
+      const snapshotCost = item?.unitCost !== null && item?.unitCost !== void 0 ? Number(item.unitCost) : NaN;
+      const unitCost = Number.isFinite(snapshotCost) && snapshotCost >= 0 ? snapshotCost : (Number(product?.cost) || 0) * factor;
+      row.cost += unitCost * quantity;
     }
   }
   const rows = Array.from(grouped.values()).map((row) => {
@@ -8790,10 +9509,10 @@ async function getReportProfitByPresentation(from, to) {
       presentationName: row.presentationName,
       baseUnit: row.baseUnit,
       presentationFactor: row.presentationFactor,
-      quantity: round23(row.quantity),
-      revenue: round23(row.revenue),
-      cost: round23(row.cost),
-      profit: round23(profit),
+      quantity: round24(row.quantity),
+      revenue: round24(row.revenue),
+      cost: round24(row.cost),
+      profit: round24(profit),
       marginPct: safePercent(profit, row.revenue)
     };
   }).sort((a, b) => b.profit - a.profit);
@@ -8804,10 +9523,10 @@ async function getReportProfitByPresentation(from, to) {
     rows,
     summary: {
       presentationCount: rows.length,
-      totalQuantity: round23(rows.reduce((sum, row) => sum + row.quantity, 0)),
-      totalRevenue: round23(totalRevenue),
-      totalCost: round23(totalCost),
-      totalProfit: round23(totalProfit),
+      totalQuantity: round24(rows.reduce((sum, row) => sum + row.quantity, 0)),
+      totalRevenue: round24(totalRevenue),
+      totalCost: round24(totalCost),
+      totalProfit: round24(totalProfit),
       marginPct: safePercent(totalProfit, totalRevenue),
       invoiceCount: invoices.length
     }
@@ -8856,7 +9575,7 @@ async function getAgingReport() {
   try {
     const now = /* @__PURE__ */ new Date();
     const rate = await getExchangeRateValue();
-    const round25 = (n) => Math.round(n * 100) / 100;
+    const round26 = (n) => Math.round(n * 100) / 100;
     const creditInvoices = await db_default.salesInvoice.findMany({
       where: { status: "COMPLETED", pendingBalance: { gt: 5e-3 } },
       select: {
@@ -8873,7 +9592,7 @@ async function getAgingReport() {
     const cxcByCustomer = /* @__PURE__ */ new Map();
     const cxcTotals = emptyAgingTotals();
     for (const inv of creditInvoices) {
-      const amount = round25(Number(inv.pendingBalance) || 0);
+      const amount = round26(Number(inv.pendingBalance) || 0);
       const bucket = agingBucketOf(inv.date, now);
       addToTotals(cxcTotals, bucket, amount, 1);
       const cust = inv.customer || { id: inv.customerId, fullName: "(Cliente eliminado)", phone: null, documentId: null };
@@ -8896,7 +9615,7 @@ async function getAgingReport() {
         invoiceId: inv.id,
         invoiceNumber: inv.invoiceNumber,
         date: inv.date,
-        totalAmount: round25(Number(inv.totalAmount) || 0),
+        totalAmount: round26(Number(inv.totalAmount) || 0),
         pendingBalance: amount,
         bucket
       });
@@ -8913,7 +9632,7 @@ async function getAgingReport() {
     const cxpBySupplier = /* @__PURE__ */ new Map();
     const cxpTotals = emptyAgingTotals();
     for (const ap of payables) {
-      const remaining = round25((Number(ap.amount) || 0) - (Number(ap.paidAmount) || 0));
+      const remaining = round26((Number(ap.amount) || 0) - (Number(ap.paidAmount) || 0));
       if (remaining <= 5e-3) continue;
       const reference = parseDateString(ap.purchaseInvoice?.dueDate) || parseDateString(ap.purchaseInvoice?.date) || ap.createdAt;
       const bucket = agingBucketOf(reference, now);
@@ -8935,8 +9654,8 @@ async function getAgingReport() {
         invoiceNumber: ap.purchaseInvoice?.invoiceNumber,
         date: ap.purchaseInvoice?.date,
         dueDate: ap.purchaseInvoice?.dueDate,
-        amount: round25(Number(ap.amount) || 0),
-        paidAmount: round25(Number(ap.paidAmount) || 0),
+        amount: round26(Number(ap.amount) || 0),
+        paidAmount: round26(Number(ap.paidAmount) || 0),
         remaining,
         bucket
       });
@@ -9069,19 +9788,19 @@ async function getDispatcherProductivityReport(from, to, productIds, categoryId)
     dispatcherId: r.dispatcherId,
     dispatcherName: r.dispatcherName,
     dispatches: r.dispatches,
-    units: round23(r.units),
-    revenue: round23(r.revenue),
-    revenueUSD: round23(r.revenue / rate),
+    units: round24(r.units),
+    revenue: round24(r.revenue),
+    revenueUSD: round24(r.revenue / rate),
     sharePct: safePercent(r.revenue, totalRevenue),
-    avgTicket: r.dispatches > 0 ? round23(r.revenue / r.dispatches) : 0,
-    avgItems: r.dispatches > 0 ? round23(r.units / r.dispatches) : 0
+    avgTicket: r.dispatches > 0 ? round24(r.revenue / r.dispatches) : 0,
+    avgItems: r.dispatches > 0 ? round24(r.units / r.dispatches) : 0
   })).sort((a, b) => b.revenue - a.revenue);
   const topDispatcher = rows.length > 0 ? rows[0] : null;
-  const avgItemsPerDispatch = totalDispatches > 0 ? round23(totalUnits / totalDispatches) : 0;
+  const avgItemsPerDispatch = totalDispatches > 0 ? round24(totalUnits / totalDispatches) : 0;
   return {
     isDispatcherMode,
     rows,
-    total: { revenue: round23(totalRevenue), revenueUSD: round23(totalRevenue / rate), dispatches: totalDispatches, units: round23(totalUnits), avgItemsPerDispatch },
+    total: { revenue: round24(totalRevenue), revenueUSD: round24(totalRevenue / rate), dispatches: totalDispatches, units: round24(totalUnits), avgItemsPerDispatch },
     topDispatcher: topDispatcher ? { name: topDispatcher.dispatcherName, revenue: topDispatcher.revenue, sharePct: topDispatcher.sharePct } : null,
     exchangeRate: rate,
     activeDispatchers: rows.length
@@ -9119,7 +9838,7 @@ async function runStockSafeTransaction(fn) {
 
 // src/lib/actions/route-settlements.ts
 var FALLBACK_INVENTORY_TYPE = "MOSTRADOR";
-function round24(value) {
+function round25(value) {
   return Math.round((Number(value) || 0) * 100) / 100;
 }
 async function resolveInventoryType(tx, productId, invoiceInventoryType) {
@@ -9408,7 +10127,7 @@ async function settleRouteOrder(request) {
             productName: item.productName,
             quantity,
             unitPrice: item.unitPrice,
-            totalPrice: round24(item.unitPrice * quantity)
+            totalPrice: round25(item.unitPrice * quantity)
           }
         });
       }
@@ -9531,35 +10250,6 @@ __export(sales_exports, {
 });
 init_db();
 
-// src/lib/presentations.ts
-var getBulkPresentationOptions = (product) => {
-  if (!product) return [];
-  const options = [];
-  const push = (key, name, factor) => {
-    if (typeof name === "string" && name.trim().length > 0 && Number(factor) > 0) {
-      options.push({ key, name: name.trim(), factor: Number(factor) });
-    }
-  };
-  push("bulk", product.bulkUnit, product.unitsPerBulk);
-  if (product.hasBoxOption && Number(product.unitsPerBox) > 1 && !options.some((o) => o.key === "bulk")) {
-    options.push({ key: "box", name: product.bulkUnit || "Caja", factor: Number(product.unitsPerBox) });
-  }
-  push("bulk2", product.bulkUnit2, product.unitsPerBulk2);
-  push("bulk3", product.bulkUnit3, product.unitsPerBulk3);
-  return options;
-};
-var resolvePresentationFactor = (product, presentation, presentationName, presentationFactor) => {
-  if (typeof presentationFactor === "number" && presentationFactor > 0) return presentationFactor;
-  const opts = getBulkPresentationOptions(product);
-  const name = presentationName?.trim().toLowerCase();
-  const match = opts.find(
-    (o) => o.key === presentation || name && o.name.toLowerCase() === name
-  );
-  if (match) return match.factor;
-  if (presentation === "box") return Number(product.unitsPerBox || 1);
-  return 1;
-};
-
 // src/lib/stock-policy.ts
 var INSUFFICIENT_STOCK_CODE = "INSUFFICIENT_STOCK";
 var InsufficientStockError = class extends Error {
@@ -9583,26 +10273,6 @@ function buildInsufficientStockMessage(productName, available, requested) {
 function formatUnits(value) {
   const rounded = Math.round((Number(value) || 0) * 100) / 100;
   return `${rounded} unidades`;
-}
-
-// src/lib/credit-days.ts
-var FALLBACK_CREDIT_DAYS = 30;
-function getEffectiveCreditDays(customer, settings) {
-  const individual = customer?.creditDays;
-  if (typeof individual === "number" && Number.isFinite(individual) && individual > 0) {
-    return Math.floor(individual);
-  }
-  const global = settings?.defaultCreditDays;
-  if (typeof global === "number" && Number.isFinite(global) && global > 0) {
-    return Math.floor(global);
-  }
-  return FALLBACK_CREDIT_DAYS;
-}
-function computeCreditDueDate(invoiceDate, effectiveDays) {
-  const dueDate = new Date(invoiceDate.getTime());
-  const days = typeof effectiveDays === "number" && Number.isFinite(effectiveDays) && effectiveDays > 0 ? Math.floor(effectiveDays) : FALLBACK_CREDIT_DAYS;
-  dueDate.setDate(dueDate.getDate() + days);
-  return dueDate;
 }
 
 // src/lib/actions/sales.ts
@@ -11088,6 +11758,7 @@ var actionModules = {
   "gold-purchase": gold_purchase_exports,
   "gold": gold_exports,
   "held-sales": held_sales_exports,
+  "historical-sales-import": historical_sales_import_exports,
   "import-history": import_history_exports,
   "init-data": init_data_exports,
   "installments": installments_exports,
